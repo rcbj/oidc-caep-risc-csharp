@@ -13,7 +13,12 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates && rm -rf /var/lib/apt/lists/*
+# IyaSec.IyaPep is built here from a pinned commit. The csproj is not packable; -p:IsPackable=true
+# still produces the nupkg. A missing package fails this build. The tests do not skip it.
+RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
+ && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
+ && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -c Release -p:IsPackable=true -o /nupkg --nologo
 WORKDIR /src
 COPY . .
 RUN dotnet test --nologo && python3 -m unittest discover -s scripts -p 'test_*.py' -v
@@ -22,7 +27,12 @@ RUN dotnet test --nologo && python3 -m unittest discover -s scripts -p 'test_*.p
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
+ && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
+ && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -c Release -p:IsPackable=true -o /nupkg --nologo
 WORKDIR /src
+COPY nuget.config ./
 COPY src src
 COPY demo/OidcCaepRisc.Demo.csproj demo/Program.cs demo/
 RUN dotnet publish demo/OidcCaepRisc.Demo.csproj -c Release -o /out --nologo -p:UseAppHost=false

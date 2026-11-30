@@ -12,5 +12,11 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\src\IyaSec.OidcCaepRisc\IyaSec.OidcCaepRisc.csproj" />
+    <PackageReference Include="IyaSec.IyaPep" Version="0.1.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>IyaSec.OidcCaepRisc.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 </Project>

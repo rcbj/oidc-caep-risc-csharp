@@ -41,6 +41,12 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 
 `redirectUri`, `postLogoutRedirectUri`, and a per-request `AuthorizeOptions.RedirectUri` must be https, or http on a loopback host (`localhost`, `127.0.0.1`, `[::1]`). `allowInsecure` does not relax this; it only lets the provider's own endpoints use http.
 
+## Embedded PEP
+
+A `pep` object turns on the embedded iya-sts PEP (`IyaSec.IyaPep` 0.1.0). It is off when the section is absent. `name` and `assertionKey` are required. `mode` is `local` (the default) or `central`. `pdpUrl` defaults to the issuer and `application` to `clientId`. Only a Permit is HTTP 200; every PEP failure is 403. The assertion key is a key of its own: `SigningKey.PemThumbprint` must differ from the `private_key_jwt` key, the DPoP key, and the Shared Signals TLS client key. Mutual-TLS client certificates are not sent. `rp.Decide`, `rp.DecideSession`, and `rp.Stop` are the host's calls. `docs/remote-pep.md` is the full account. The Docker build packs `iya-pep-csharp` commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692` into `/nupkg`; this library does not publish that package.
+
+`python3 scripts/configure_iya_sts.py --pep` registers the demo's PEP (a bare `--pep` is local). `GET /attribute-protected` and `GET /orders/42` are 401 when signed out, then 200 or 403. The header links those pages. The signed-in name is the UserInfo username.
+
 ### DPoP
 
 When DPoP is in use, a proof (`typ` `dpop+jwt`, the public `jwk`, `jti`, `htm`, `htu` without query or fragment, `iat`) goes on every PAR request and every token request (code, refresh, client credentials), and `dpop_jkt` (the key's RFC 7638 thumbprint) goes on the authorization request (in the PAR body when PAR is used). The token response's `token_type` must then be `DPoP`; without a proof it must be `Bearer`. A 400 `use_dpop_nonce` from the authorization server, or a 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` from a resource server, is retried once with the nonce the response gave, and the latest nonce per origin is sent on the next proof.
@@ -90,7 +96,7 @@ The tests build an in-process stub provider and a stub transmitter. They do not 
 docker compose up --build
 ```
 
-`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts `Authorize` and redirects. `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /live-status` is JSON for the sign-in and the Shared Signals events this process has accepted. It does not include tokens. The demo passes its local session id to `Complete`, reads the access token with `SessionAccessToken` (and calls UserInfo with it) on `GET /`, removes it on sign-out, and builds the receiver `WithRelyingParty`. The install script registers the client with `id_token_signed_response_alg` RS256 (`oauthIdTokenSignedResponseAlg`).
+`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts `Authorize` and redirects (`prompt` on the query is passed to `Authorize`). `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /attribute-protected` and `GET /orders/42` (and `POST /orders/42`) ask the PEP: 401 when signed out, 403 when no decision can be asked, otherwise the decision's status. The header links `/`, `/attribute-protected`, and `/orders/42`, and a signed-in page names the UserInfo username. `GET /live-status` is JSON for the sign-in and the Shared Signals events this process has accepted. It does not include tokens. It reports `dpop`, and, when a PEP is configured, `pep` without the assertion key. The demo passes its local session id to `Complete`, reads the access token with `SessionAccessToken` (and calls UserInfo with it) on `GET /`, removes it on sign-out, and builds the receiver `WithRelyingParty`. Shutdown stops the PEP. The install script registers the client with `id_token_signed_response_alg` RS256 (`oauthIdTokenSignedResponseAlg`). `--pep` adds the PEP's account, key, catalogue row, and policy.
 
 `docker-compose.yml` sets `network_mode: host`. The image sets `ENV PORT=3000`. The health check calls `http://127.0.0.1:${PORT}/healthz`. The running container's `PORT` wins over the shell's when `scripts/configure_iya_sts.py` registers the application.
 

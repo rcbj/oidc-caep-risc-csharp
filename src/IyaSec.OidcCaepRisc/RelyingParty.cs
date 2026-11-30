@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using IyaSec.IyaPep;
 
 namespace IyaSec.Oidc;
 
@@ -15,17 +17,20 @@ public sealed class RelyingParty
     readonly Dictionary<string, object?> metadata;
     readonly JwsCrypto.Material? key;
     readonly Dpop? dpop;
+    readonly Pep? pep;
+    readonly ConcurrentDictionary<string, Login> logins = new();
     readonly List<string> algorithms;
     List<Dictionary<string, object?>>? jwks;
     readonly Dictionary<string, long> usedCodes = new();
     CachedCredentials? cached;
 
-    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop)
+    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop, Pep? pep)
     {
         this.config = config;
         this.metadata = metadata;
         this.key = key;
         this.dpop = dpop;
+        this.pep = pep;
         algorithms = Discovery.IdTokenAlgorithms(Jsons.List(metadata.GetValueOrDefault("id_token_signing_alg_values_supported")),
             config.GetValueOrDefault("idTokenSignedResponseAlg") == null ? null : Convert.ToString(config["idTokenSignedResponseAlg"]),
             Strings(config.GetValueOrDefault("idTokenSigningAlgs")));
@@ -114,11 +119,25 @@ public sealed class RelyingParty
                 throw new OidcError("discovery", "the provider requires pushed authorization requests and has no pushed_authorization_request_endpoint");
             }
         }
-        var dpop = DpopFor(config, metadata);
-        JwsCrypto.Material? key = Text(config.GetValueOrDefault("privateKeyPem"))
-            ? JwsCrypto.LoadPrivateKey(Convert.ToString(config["privateKeyPem"])!, config.GetValueOrDefault("privateKeyAlg") == null ? "RS256" : Convert.ToString(config["privateKeyAlg"])!)
-            : null;
-        return new RelyingParty(config, metadata, key, dpop);
+        Dpop? dpop = null;
+        Pep? pep = null;
+        try
+        {
+            dpop = DpopFor(config, metadata);
+            JwsCrypto.Material? key = Text(config.GetValueOrDefault("privateKeyPem"))
+                ? JwsCrypto.LoadPrivateKey(Convert.ToString(config["privateKeyPem"])!, config.GetValueOrDefault("privateKeyAlg") == null ? "RS256" : Convert.ToString(config["privateKeyAlg"])!)
+                : null;
+            pep = PepWiring.Build(config, metadata, dpop);
+            var party = new RelyingParty(config, metadata, key, dpop, pep);
+            pep?.Start();
+            return party;
+        }
+        catch
+        {
+            try { pep?.Close(); } catch (Exception) { }
+            dpop?.Dispose();
+            throw;
+        }
     }
 
     // dpop auto: proofs when the provider advertises ES256 in dpop_signing_alg_values_supported.
@@ -277,6 +296,7 @@ public sealed class RelyingParty
         var login = LoginFrom(tokens, claims);
         login.SessionId = Text(sessionId) ? sessionId! : Codec.RandomToken();
         SessionStore.Set(login.SessionId, Held(login));
+        RememberSession(login);
         return login;
     }
 
@@ -293,7 +313,7 @@ public sealed class RelyingParty
         if (held.ExpiresAt == null || held.ExpiresAt.Value > DateTime.UtcNow.AddSeconds(30)) return held.AccessToken;
         if (!Text(held.RefreshToken))
         {
-            SessionStore.Remove(sessionId);
+            RemoveSession(sessionId);
             throw new OidcError("session", "the session's access token has expired and there is no refresh token");
         }
         Login refreshed;
@@ -309,17 +329,59 @@ public sealed class RelyingParty
         }
         catch (OidcError err)
         {
-            SessionStore.Remove(sessionId);
+            RemoveSession(sessionId);
             throw new OidcError("session", "the session's tokens could not be refreshed: " + err.Message, err, err.OauthError);
         }
         if (!Text(refreshed.Subject)) refreshed.Subject = held.Subject;
         refreshed.SessionId = sessionId;
         SessionStore.Set(sessionId, Held(refreshed));
+        RememberSession(refreshed);
         return refreshed.AccessToken;
     }
 
-    /// <summary>Forgets a session's tokens (sign-out, or a CAEP session-revoked).</summary>
-    public void RemoveSession(string sessionId) => SessionStore.Remove(sessionId);
+    /// <summary>Forgets a session's tokens and the sign-in <see cref="DecideSession"/> reads.</summary>
+    public void RemoveSession(string sessionId)
+    {
+        SessionStore.Remove(sessionId);
+        logins.TryRemove(sessionId, out _);
+    }
+
+    /// <summary>The embedded PEP, or null when the configuration has no pep section.</summary>
+    public Pep? Pep() => pep;
+
+    /// <summary>
+    /// Asks the PEP. No section is Unavailable (<c>no pep section is configured</c>), never a Permit.
+    /// UserInfo is laid over the ID token claims; the subject id stays username, else
+    /// preferred_username, else sub.
+    /// </summary>
+    public Decision Decide(Login? login, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
+    {
+        if (pep == null) return Decision.Unavailable("no pep section is configured");
+        return pep.Decide(PepWiring.SubjectWithUserinfo(login, userinfo), access);
+    }
+
+    /// <summary>
+    /// The decision for a remembered sign-in. A missing session is Deny (<c>no signed-in session</c>)
+    /// and the PDP is not asked, including when no PEP is configured.
+    /// </summary>
+    public Decision DecideSession(string sessionId, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
+    {
+        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(sessionId, out var login))
+        {
+            return Decision.Deny("no signed-in session");
+        }
+        return Decide(login, access, userinfo);
+    }
+
+    /// <summary>Keeps a sign-in so <see cref="DecideSession"/> can find it. The session id is <see cref="Login.SessionId"/>.</summary>
+    public void RememberSession(Login login)
+    {
+        if (string.IsNullOrEmpty(login.SessionId)) return;
+        logins[login.SessionId] = login;
+    }
+
+    /// <summary>Stops the PEP's background thread. The DPoP key is left in place.</summary>
+    public void Stop() => pep?.Stop();
 
     /// <summary>
     /// One request to a resource server with an access token: <c>Authorization: DPoP</c> and a

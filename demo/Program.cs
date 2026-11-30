@@ -6,6 +6,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using IyaSec.IyaPep;
 using IyaSec.Oidc;
 using static DemoSupport;
 
@@ -58,37 +59,44 @@ else
 
 using var listener = Listen(port);
 Console.WriteLine("oidc-caep-risc-csharp demo on port " + port);
-while (listener.IsListening)
+try
 {
-    HttpListenerContext context;
-    try
+    while (listener.IsListening)
     {
-        context = listener.GetContext();
-    }
-    catch (HttpListenerException)
-    {
-        break;
-    }
-    catch (ObjectDisposedException)
-    {
-        break;
-    }
-    try
-    {
-        application.Route(context);
-    }
-    catch (Exception err)
-    {
-        Console.Error.WriteLine("demo: " + err);
+        HttpListenerContext context;
         try
         {
-            application.Send(context.Response, 500, Page("Error", "<h1>Something went wrong</h1><p class=\"problem\">" + DemoApp.Logged + "</p><p><a href=\"/\">Home</a></p>"), "text/html; charset=utf-8", null);
+            context = listener.GetContext();
         }
-        catch (Exception)
+        catch (HttpListenerException)
         {
-            try { context.Response.Abort(); } catch (Exception) { }
+            break;
+        }
+        catch (ObjectDisposedException)
+        {
+            break;
+        }
+        try
+        {
+            application.Route(context);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: " + err);
+            try
+            {
+                application.Send(context.Response, 500, Page("Error", "<h1>Something went wrong</h1><p class=\"problem\">" + DemoApp.Logged + "</p><p><a href=\"/\">Home</a></p>"), "text/html; charset=utf-8", null);
+            }
+            catch (Exception)
+            {
+                try { context.Response.Abort(); } catch (Exception) { }
+            }
         }
     }
+}
+finally
+{
+    application.Shutdown();
 }
 
 static HttpListener Listen(int port)
@@ -197,10 +205,22 @@ public static string MoveOrigin(string value, string publicUrl)
     return builder.Uri.AbsoluteUri;
 }
 
-public static string Page(string title, string body) =>
-    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>"
-    + Web(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">oidc-caep-risc demo</a></header><main>\n"
-    + body + "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>\n</html>\n";
+public static string Page(string title, string body, string? account = null)
+{
+    var menu = "";
+    if (!string.IsNullOrEmpty(account))
+    {
+        menu = "<details class=\"acct-menu\"><summary>" + Web(account) + "</summary><div role=\"menu\">"
+            + "<a role=\"menuitem\" href=\"/login?prompt=login\">Sign in with another account</a>"
+            + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form></div></details>";
+    }
+    var nav = "<nav class=\"site-nav\"><a href=\"/attribute-protected\">Attribute-protected</a> "
+        + "<a href=\"/orders/42\">Order 42</a></nav>";
+    return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>"
+        + Web(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header class=\"topbar\"><a href=\"/\">oidc-caep-risc demo</a>"
+        + nav + menu + "</header><main>\n"
+        + body + "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>\n</html>\n";
+}
 
 public static string Web(string value) => System.Net.WebUtility.HtmlEncode(value);
 
@@ -225,7 +245,7 @@ public static string ConfigDir(string path)
 }
 }
 
-sealed class DemoApp
+public sealed class DemoApp
 {
     const string CookieSession = "oidc_session";
     const string CookieTxn = "oidc_txn";
@@ -272,6 +292,9 @@ sealed class DemoApp
         ["GET /login"] = Login,
         ["GET /callback"] = Callback,
         ["POST /logout"] = Logout,
+        ["GET /attribute-protected"] = context => DecidePage(context, "read", "attribute-protected", "attr1", false, null),
+        ["GET /orders/42"] = context => DecidePage(context, "read", "order", "42", true, "42"),
+        ["POST /orders/42"] = context => DecidePage(context, "write", "order", "42", true, "42"),
     };
 
     public void Route(HttpListenerContext context)
@@ -321,7 +344,7 @@ sealed class DemoApp
                 tokens = "access token valid (" + (party.UsesDpop ? "DPoP-bound" : "Bearer") + ")";
                 try
                 {
-                    party.UserInfo(access, sess.Login.Subject);
+                    sess.Userinfo = party.UserInfo(access, sess.Login.Subject);
                     tokens += "; UserInfo answered for this subject";
                 }
                 catch (Exception err)
@@ -340,9 +363,7 @@ sealed class DemoApp
         if (sess?.Login != null)
         {
             var login = sess.Login;
-            var who = login.PreferredUsername;
-            if (string.IsNullOrEmpty(who)) who = login.Email;
-            if (string.IsNullOrEmpty(who)) who = login.Subject;
+            var who = Username(login, sess.Userinfo);
             var rows = "";
             foreach (var row in new[]
             {
@@ -350,7 +371,8 @@ sealed class DemoApp
                 ("Issuer", login.Issuer),
                 ("Email", login.Email ?? ""),
                 ("Name", login.Name ?? ""),
-                ("Username", login.PreferredUsername ?? ""),
+                ("Username", who),
+                ("acr", Acr(login, sess.Userinfo)),
             })
             {
                 if (row.Item2.Length == 0) continue;
@@ -360,7 +382,7 @@ sealed class DemoApp
                 + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them."
                 + (tokens.Length == 0 ? "" : " Tokens: " + Web(tokens) + ".") + "</small></p><p><small>Shared Signals: "
                 + Web(State()) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
-            Send(context.Response, 200, Page("Signed in", body), "text/html; charset=utf-8", null);
+            Send(context.Response, 200, Page("Signed in", body, who), "text/html; charset=utf-8", null);
             return;
         }
         var issuer = "";
@@ -380,8 +402,25 @@ sealed class DemoApp
     // accepted, for scripts/live_iya_sts.py. It never carries a token or an ID Token.
     void LiveStatus(HttpListenerContext context)
     {
-        var (_, sess) = SessionOf(context.Request);
+        var (sid, sess) = SessionOf(context.Request);
+        RelyingParty? party = null;
+        lock (gate) { if (loaded) party = rp; }
+        if (sess?.Login != null && party != null)
+        {
+            try
+            {
+                KeepUserinfo(party, sid, sess);
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine("demo: userinfo: " + err);
+            }
+        }
         string? subject = null;
+        string? username = null;
+        string? sub = null;
+        string? acr = null;
+        string? tokenType = null;
         if (sess?.Login != null)
         {
             var login = sess.Login;
@@ -389,6 +428,16 @@ sealed class DemoApp
             if (string.IsNullOrEmpty(subject)) subject = login.Email;
             if (string.IsNullOrEmpty(subject)) subject = login.Subject;
             if (string.IsNullOrEmpty(subject)) subject = null;
+            username = Username(login, sess.Userinfo);
+            sub = login.Subject;
+            var shown = Acr(login, sess.Userinfo);
+            acr = shown.Length == 0 ? null : shown;
+            tokenType = login.TokenType.Length == 0 ? null : login.TokenType;
+            if (party != null)
+            {
+                var held = party.SessionStore.Get(sid);
+                if (held != null && held.TokenType.Length > 0) tokenType = held.TokenType;
+            }
         }
         List<Dictionary<string, object?>> events;
         string state;
@@ -399,14 +448,21 @@ sealed class DemoApp
         }
         bool? dpop;
         lock (gate) dpop = loaded && rp != null ? rp.UsesDpop : null;
-        var body = JsonSerializer.Serialize(new Dictionary<string, object?>
+        var payload = new Dictionary<string, object?>
         {
             ["signedIn"] = sess?.Login != null,
             ["dpop"] = dpop,
             ["subject"] = subject,
+            ["username"] = username,
+            ["sub"] = sub,
+            ["acr"] = acr,
+            ["tokenType"] = tokenType,
             ["receiver"] = state,
             ["events"] = events,
-        });
+        };
+        var reported = PepWiring.StatusDict(party?.Pep());
+        if (reported != null) payload["pep"] = reported;
+        var body = JsonSerializer.Serialize(payload);
         Send(context.Response, 200, body, "application/json", null);
     }
 
@@ -446,7 +502,10 @@ sealed class DemoApp
         RelyingParty.Transaction request;
         try
         {
-            request = party.Authorize();
+            var prompt = context.Request.QueryString["prompt"];
+            RelyingParty.AuthorizeOptions? options = null;
+            if (!string.IsNullOrEmpty(prompt)) options = new RelyingParty.AuthorizeOptions { Prompt = prompt };
+            request = party.Authorize(options);
         }
         catch (Exception err)
         {
@@ -762,6 +821,157 @@ sealed class DemoApp
         return cookie?.Value ?? "";
     }
 
+    // A planted sign-in for tests. The session id is the login's when it already has one.
+    internal string Plant(RelyingParty.Login login, IReadOnlyDictionary<string, object?>? userinfo = null)
+    {
+        var sid = string.IsNullOrEmpty(login.SessionId) ? Codec.RandomToken() : login.SessionId;
+        login.SessionId = sid;
+        Dictionary<string, object?>? copy = null;
+        if (userinfo != null)
+        {
+            copy = new Dictionary<string, object?>();
+            foreach (var entry in userinfo) copy[entry.Key] = entry.Value;
+        }
+        lock (gate)
+        {
+            sessions[sid] = new Session(login, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 8 * 3600) { Userinfo = copy };
+        }
+        return sid;
+    }
+
+    // Skips reading a configuration file. Tests install a relying party they built.
+    internal void Install(RelyingParty party)
+    {
+        lock (gate)
+        {
+            rp = party;
+            loaded = true;
+            rpErr = null;
+        }
+    }
+
+    public void Shutdown()
+    {
+        SignalsReceiver? current;
+        RelyingParty? party;
+        lock (gate)
+        {
+            current = receiver;
+            party = rp;
+            receiver = null;
+        }
+        try { current?.Stop(); }
+        catch (Exception err) { Console.Error.WriteLine("ssf: stop: " + err.Message); }
+        try { party?.Stop(); }
+        catch (Exception err) { Console.Error.WriteLine("pep: stop: " + err.Message); }
+    }
+
+    void DecidePage(HttpListenerContext context, string action, string resourceType, string resourceId, bool order, string? orderId)
+    {
+        var (sid, sess) = SessionOf(context.Request);
+        if (sess?.Login == null)
+        {
+            Send(context.Response, 401, Page("Sign in first", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>"), "text/html; charset=utf-8", null);
+            return;
+        }
+        RelyingParty? party;
+        try
+        {
+            party = Open();
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: the relying party is not configured: " + err);
+            party = null;
+        }
+        var who = Username(sess.Login, sess.Userinfo);
+        if (party == null || party.Pep() == null)
+        {
+            Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>", who), "text/html; charset=utf-8", null);
+            return;
+        }
+        Access access;
+        try
+        {
+            access = Access.Of(action, resourceType, resourceId);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: access: " + err);
+            Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>", who), "text/html; charset=utf-8", null);
+            return;
+        }
+        IReadOnlyDictionary<string, object?>? info = sess.Userinfo;
+        try
+        {
+            info = KeepUserinfo(party, sid, sess);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: userinfo: " + err);
+        }
+        who = Username(sess.Login, info);
+        var decision = party.Decide(sess.Login, access, info);
+        if (decision.IsPermit)
+        {
+            if (order)
+            {
+                var body = "<h1>Order " + Web(orderId ?? "") + "</h1><p>The PEP permitted <code>" + Web(action) + "</code>.</p>";
+                Send(context.Response, decision.HttpStatus, Page("Order " + (orderId ?? ""), body, who), "text/html; charset=utf-8", null);
+                return;
+            }
+            Send(context.Response, decision.HttpStatus, Page("Allowed", "<h1>Allowed</h1><p>The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>", who), "text/html; charset=utf-8", null);
+            return;
+        }
+        Send(context.Response, decision.HttpStatus, Page("Not allowed", "<h1>Not allowed</h1>", who), "text/html; charset=utf-8", null);
+    }
+
+    Dictionary<string, object?> KeepUserinfo(RelyingParty party, string sid, Session sess)
+    {
+        var cached = sess.Userinfo ?? new Dictionary<string, object?>();
+        var access = party.SessionAccessToken(sid);
+        var info = party.UserInfo(access, sess.Login.Subject);
+        sess.Userinfo = info;
+        return info;
+    }
+
+    static string Username(RelyingParty.Login login, IReadOnlyDictionary<string, object?>? info)
+    {
+        var claims = new Dictionary<string, object?>();
+        if (login.Claims != null)
+        {
+            foreach (var entry in login.Claims) claims[entry.Key] = entry.Value;
+        }
+        if (info != null)
+        {
+            foreach (var entry in info) claims[entry.Key] = entry.Value;
+        }
+        foreach (var key in new[] { "username", "preferred_username" })
+        {
+            if (claims.TryGetValue(key, out var value) && value is string text && text.Length > 0) return text;
+        }
+        if (!string.IsNullOrEmpty(login.PreferredUsername)) return login.PreferredUsername;
+        return login.Subject ?? "";
+    }
+
+    static string Acr(RelyingParty.Login login, IReadOnlyDictionary<string, object?>? info)
+    {
+        object? value = null;
+        if (info != null && info.ContainsKey("acr")) value = info["acr"];
+        else if (login.Claims != null && login.Claims.ContainsKey("acr")) value = login.Claims["acr"];
+        if (value is System.Collections.IEnumerable list && value is not string)
+        {
+            var parts = new List<string>();
+            foreach (var item in list)
+            {
+                var text = Convert.ToString(item, CultureInfo.InvariantCulture) ?? "";
+                if (text.Trim().Length > 0) parts.Add(text);
+            }
+            return string.Join(" ", parts);
+        }
+        return value == null ? "" : Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+    }
+
     static string ReadAsset(string name)
     {
         foreach (var path in new[]
@@ -787,5 +997,6 @@ sealed class DemoApp
 
         public RelyingParty.Login Login { get; }
         public long Expires { get; }
+        public Dictionary<string, object?>? Userinfo { get; set; }
     }
 }
