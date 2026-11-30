@@ -135,6 +135,9 @@ public sealed class Dpop : IDisposable
         return uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped).ToLowerInvariant();
     }
 
+    /// <summary>The private key as PKCS#8 PEM, so a thumbprint can use <c>SigningKey.PemThumbprint</c>.</summary>
+    public string ExportPkcs8Pem() => key.ExportPkcs8PrivateKeyPem();
+
     /// <summary>Releases the key.</summary>
     public void Dispose() => key.Dispose();
 }
