@@ -4,7 +4,9 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.Oidc;
 
@@ -17,20 +19,28 @@ public sealed class RelyingParty
     readonly Dictionary<string, object?> metadata;
     readonly JwsCrypto.Material? key;
     readonly Dpop? dpop;
+#if IYA_PEP
     readonly Pep? pep;
+#endif
     readonly ConcurrentDictionary<string, Login> logins = new();
     readonly List<string> algorithms;
     List<Dictionary<string, object?>>? jwks;
     readonly Dictionary<string, long> usedCodes = new();
     CachedCredentials? cached;
 
+#if IYA_PEP
     RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop, Pep? pep)
+#else
+    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop)
+#endif
     {
         this.config = config;
         this.metadata = metadata;
         this.key = key;
         this.dpop = dpop;
+#if IYA_PEP
         this.pep = pep;
+#endif
         algorithms = Discovery.IdTokenAlgorithms(Jsons.List(metadata.GetValueOrDefault("id_token_signing_alg_values_supported")),
             config.GetValueOrDefault("idTokenSignedResponseAlg") == null ? null : Convert.ToString(config["idTokenSignedResponseAlg"]),
             Strings(config.GetValueOrDefault("idTokenSigningAlgs")));
@@ -120,21 +130,36 @@ public sealed class RelyingParty
             }
         }
         Dpop? dpop = null;
+#if IYA_PEP
         Pep? pep = null;
+#else
+        // Refused rather than ignored, as the Rust crate without its `pep`
+        // feature: an application that asked for a PEP never runs without one.
+        if (config.GetValueOrDefault("pep") != null)
+        {
+            throw new OidcError("config", PepNotBuilt);
+        }
+#endif
         try
         {
             dpop = DpopFor(config, metadata);
             JwsCrypto.Material? key = Text(config.GetValueOrDefault("privateKeyPem"))
                 ? JwsCrypto.LoadPrivateKey(Convert.ToString(config["privateKeyPem"])!, config.GetValueOrDefault("privateKeyAlg") == null ? "RS256" : Convert.ToString(config["privateKeyAlg"])!)
                 : null;
+#if IYA_PEP
             pep = PepWiring.Build(config, metadata, dpop);
             var party = new RelyingParty(config, metadata, key, dpop, pep);
             pep?.Start();
+#else
+            var party = new RelyingParty(config, metadata, key, dpop);
+#endif
             return party;
         }
         catch
         {
+#if IYA_PEP
             try { pep?.Close(); } catch (Exception) { }
+#endif
             dpop?.Dispose();
             throw;
         }
@@ -346,6 +371,20 @@ public sealed class RelyingParty
         logins.TryRemove(sessionId, out _);
     }
 
+    /// <summary>
+    /// The refusal of a <c>pep</c> section by a build without the embedded PEP
+    /// (the Rust crate's <c>pep</c> feature is <c>-p:IyaPep=true</c> here).
+    /// </summary>
+    public const string PepNotBuilt = "pep is configured, and this build has no embedded PEP (build IyaSec.OidcCaepRisc with -p:IyaPep=true; see docs/remote-pep.md)";
+
+    /// <summary>Whether this build carries the embedded PEP (<c>-p:IyaPep=true</c>).</summary>
+#if IYA_PEP
+    public const bool PepBuilt = true;
+#else
+    public const bool PepBuilt = false;
+#endif
+
+#if IYA_PEP
     /// <summary>The embedded PEP, or null when the configuration has no pep section.</summary>
     public Pep? Pep() => pep;
 
@@ -372,6 +411,7 @@ public sealed class RelyingParty
         }
         return Decide(login, access, userinfo);
     }
+#endif
 
     /// <summary>Keeps a sign-in so <see cref="DecideSession"/> can find it. The session id is <see cref="Login.SessionId"/>.</summary>
     public void RememberSession(Login login)
@@ -381,7 +421,12 @@ public sealed class RelyingParty
     }
 
     /// <summary>Stops the PEP's background thread. The DPoP key is left in place.</summary>
-    public void Stop() => pep?.Stop();
+    public void Stop()
+    {
+#if IYA_PEP
+        pep?.Stop();
+#endif
+    }
 
     /// <summary>
     /// One request to a resource server with an access token: <c>Authorization: DPoP</c> and a

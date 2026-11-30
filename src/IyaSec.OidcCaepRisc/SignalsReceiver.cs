@@ -3,7 +3,9 @@
 
 using System.Text;
 using System.Text.RegularExpressions;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.Oidc;
 
@@ -31,7 +33,9 @@ public sealed class SignalsReceiver
     readonly bool wantsEvents;
     readonly HashSet<string> added = new();
     readonly object addedGate = new();
+#if IYA_PEP
     EventStream? pepStream;
+#endif
     Dictionary<string, object?>? config;
     Dictionary<string, object?>? stream;
     List<Dictionary<string, object?>> keys = new();
@@ -61,15 +65,21 @@ public sealed class SignalsReceiver
         headers = builder.Headers;
         eventsRequested = new List<string>(builder.EventsRequested ?? Events.DefaultEventsRequested);
         addSubjects = SubjectsOn(party);
+#if IYA_PEP
         wantsEvents = PepWiring.WantsEvents(party?.Pep());
         if (wantsEvents && !eventsRequested.Contains(Pep.PoliciesChangedEvent)) eventsRequested.Add(Pep.PoliciesChangedEvent);
+#else
+        wantsEvents = false;
+#endif
         endOn = new List<string>(builder.EndOn ?? Events.DefaultEndingEvents);
         description = builder.Description;
         pollIntervalMs = builder.PollIntervalMs;
         maxEvents = builder.MaxEvents;
         log = builder.Logger ?? new PrintLog();
         index = builder.Index ?? new SessionIndex();
+#if IYA_PEP
         if (wantsEvents) On(Pep.PoliciesChangedEvent, PolicyEvent);
+#endif
     }
 
     public static Builder New(string transmitter, Action<IReadOnlyList<string>, Dictionary<string, object?>> onEnd) => new(transmitter, onEnd);
@@ -132,7 +142,7 @@ public sealed class SignalsReceiver
         }
         running = true;
         RememberPepStream(stream);
-        ReportPep(pepStream);
+        ReportPepStream();
         ApplicationAdded();
         foreach (var live in index.Live()) SubjectAdded(live);
         var delivered = Jsons.List(stream.GetValueOrDefault("events_delivered")) ?? new List<object?>();
@@ -145,7 +155,7 @@ public sealed class SignalsReceiver
     public void Stop()
     {
         running = false;
-        ReportPep(EventStream.Down);
+        ReportPepDown();
         lock (wake) Monitor.PulseAll(wake);
         var thread = loopThread;
         if (thread != null && thread != Thread.CurrentThread)
@@ -169,12 +179,12 @@ public sealed class SignalsReceiver
         try
         {
             var more = current.GetAwaiter().GetResult();
-            ReportPep(pepStream);
+            ReportPepStream();
             return more;
         }
         catch (Exception err)
         {
-            ReportPep(EventStream.Down);
+            ReportPepDown();
             if (err is OidcError) throw;
             var cause = err is AggregateException aggregate && aggregate.InnerException != null ? aggregate.InnerException : err;
             if (cause is OidcError oidc) throw oidc;
@@ -581,6 +591,7 @@ public sealed class SignalsReceiver
         return current;
     }
 
+#if IYA_PEP
     void PolicyEvent(Dictionary<string, object?> signal)
     {
         var target = party?.Pep();
@@ -605,6 +616,10 @@ public sealed class SignalsReceiver
         var carried = delivered ?? requested is null or true;
         pepStream = carried ? EventStream.Requested : EventStream.Excluded;
     }
+
+    void ReportPepDown() => ReportPep(EventStream.Down);
+
+    void ReportPepStream() => ReportPep(pepStream);
 
     void ReportPep(EventStream? state)
     {
@@ -635,6 +650,25 @@ public sealed class SignalsReceiver
             ["verified"] = true,
         }, "Add Subject (opaque) for the application on stream " + where.Value.StreamId);
     }
+#else
+    // Without the embedded PEP (-p:IyaPep=true) there is no PEP to tell
+    // about the stream, and the application is not a subject of it.
+    void RememberPepStream(Dictionary<string, object?> current)
+    {
+    }
+
+    void ReportPepDown()
+    {
+    }
+
+    void ReportPepStream()
+    {
+    }
+
+    void ApplicationAdded()
+    {
+    }
+#endif
 
     void SubjectAdded(IReadOnlyDictionary<string, object?> session)
     {
@@ -735,12 +769,14 @@ public sealed class SignalsReceiver
         return Jsons.Write(ordered);
     }
 
+#if IYA_PEP
     static bool? ContainsPolicy(object? items)
     {
         var list = Jsons.List(items);
         if (list == null) return null;
         return list.Any(item => Convert.ToString(item) == Pep.PoliciesChangedEvent);
     }
+#endif
 
     static bool SubjectsOn(RelyingParty? relyingParty)
     {

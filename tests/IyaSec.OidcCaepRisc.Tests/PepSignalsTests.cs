@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+// The embedded PEP's tests: built with -p:IyaPep=true (Directory.Build.props).
+#if IYA_PEP
+
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -342,3 +345,4 @@ public class PepSignalsTests
         throw new InvalidOperationException("no loopback port");
     }
 }
+#endif

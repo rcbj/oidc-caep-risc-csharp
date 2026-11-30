@@ -6,7 +6,9 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 using IyaSec.Oidc;
 using static DemoSupport;
 
@@ -460,8 +462,12 @@ public sealed class DemoApp
             ["receiver"] = state,
             ["events"] = events,
         };
+#if IYA_PEP
         var reported = PepWiring.StatusDict(party?.Pep());
         if (reported != null) payload["pep"] = reported;
+#else
+        payload["pep"] = new Dictionary<string, object?> { ["enabled"] = false, ["why"] = "this demo was built without the embedded PEP (-p:IyaPep=true)" };
+#endif
         var body = JsonSerializer.Serialize(payload);
         Send(context.Response, 200, body, "application/json", null);
     }
@@ -885,6 +891,11 @@ public sealed class DemoApp
             party = null;
         }
         var who = Username(sess.Login, sess.Userinfo);
+#if !IYA_PEP
+        // Built without the embedded PEP: nothing can be decided, and only a
+        // Permit is ever a 200.
+        Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>This demo was built without the embedded PEP.</p>", who), "text/html; charset=utf-8", null);
+#else
         if (party == null || party.Pep() == null)
         {
             Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>", who), "text/html; charset=utf-8", null);
@@ -924,6 +935,7 @@ public sealed class DemoApp
             return;
         }
         Send(context.Response, decision.HttpStatus, Page("Not allowed", "<h1>Not allowed</h1>", who), "text/html; charset=utf-8", null);
+#endif
     }
 
     Dictionary<string, object?> KeepUserinfo(RelyingParty party, string sid, Session sess)

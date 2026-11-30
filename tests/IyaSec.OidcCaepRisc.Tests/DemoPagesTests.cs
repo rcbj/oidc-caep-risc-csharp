@@ -3,7 +3,9 @@
 
 using System.Net;
 using System.Text;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 using IyaSec.Oidc;
 using Xunit;
 
@@ -40,12 +42,17 @@ public class DemoPagesTests
         var sid = SignIn(site.App, site.Party);
         var denied = await site.Send("GET", "/orders/42", sid);
         Assert.Equal(403, denied.Status);
+#if IYA_PEP
         Assert.Contains("No decision could be asked for.", denied.Body);
+#else
+        Assert.Contains("built without the embedded PEP", denied.Body);
+#endif
         Assert.Contains("acct-menu", denied.Body);
         Assert.Contains("<summary>oidc-demo-user</summary>", denied.Body);
         Assert.DoesNotContain("opaque-sub", denied.Body);
     }
 
+#if IYA_PEP
     [Fact]
     public async Task TheUsernameComesFromUserInfoAndAPermitIs200()
     {
@@ -82,6 +89,7 @@ public class DemoPagesTests
         Assert.Equal(403, posted.Status);
         Assert.Contains("<h1>Not allowed</h1>", posted.Body);
     }
+#endif
 
     static RelyingParty Party(string? pdp)
     {
