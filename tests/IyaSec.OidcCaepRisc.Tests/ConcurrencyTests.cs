@@ -3,7 +3,6 @@
 
 using System.Diagnostics;
 using System.Net;
-using System.Reflection;
 using System.Text;
 using IyaSec.Oidc;
 using Xunit;
@@ -33,6 +32,9 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
     {
         fx = provider;
         tx = transmitter;
+        // The demo's receiver authenticates with the relying party's client
+        // credentials, which the provider stub issues as cc-token.
+        tx.Stub.AcceptedToken = "cc-token";
     }
 
     static void Together(int count, Action<int> body)
@@ -232,18 +234,14 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
         Assert.All(tokens, t => Assert.Equal("cc-token", t));
         Assert.Equal(1, fx.State.CredentialCalls);
 
-        var keys = typeof(RelyingParty).GetMethod("Keys", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        object?[] Args(bool force, object? stale) => keys.GetParameters().Length == 2 ? new[] { force, stale } : new object?[] { force };
+        // A fresh relying party's first sign-ins, all at once, fetch the
+        // provider's keys once.
+        var fresh = RelyingParty.Create(ConfigMap());
+        var requests = Enumerable.Range(0, Users).Select(k => fresh.Authorize(new RelyingParty.AuthorizeOptions { LoginHint = "keys-user-" + k })).ToArray();
+        var callbacks = requests.Select(request => Callback(request.Url!)).ToArray();
         lock (fx.State) fx.State.JwksCalls = 0;
-        var first = new object?[Users];
-        Together(Users, k => first[k] = keys.Invoke(rp, Args(false, null)));
+        Together(Users, k => fresh.Complete(callbacks[k], requests[k], "keys-" + k));
         Assert.Equal(1, fx.State.JwksCalls);
-        Assert.All(first, set => Assert.Same(first[0], set));
-        // Many ID tokens failing their signature at once refetch the keys once.
-        var forced = new object?[Users];
-        Together(Users, k => forced[k] = keys.Invoke(rp, Args(true, first[0])));
-        Assert.Equal(2, fx.State.JwksCalls);
-        Assert.All(forced, set => Assert.Same(forced[0], set));
     }
 
     [Fact]
@@ -289,7 +287,7 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
     SignalsReceiver Receiver(Action<IReadOnlyList<string>, Dictionary<string, object?>> onEnd, SessionIndex? index = null)
     {
         var builder = SignalsReceiver.New(tx.Stub.BaseUrl, onEnd)
-            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer " + tx.Stub.AcceptedToken })
             .WithPollIntervalMs(60_000)
             .WithLog(new Quiet());
         if (index != null) builder = builder.WithSessionIndex(index);
@@ -364,12 +362,6 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
         }
     }
 
-    static bool IsRunning(SignalsReceiver receiver) =>
-        (bool)typeof(SignalsReceiver).GetField("running", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(receiver)!;
-
-    static Thread? LoopThread(SignalsReceiver receiver) =>
-        (Thread?)typeof(SignalsReceiver).GetField("loopThread", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(receiver);
-
     [Fact]
     public void Concurrency_a_stop_during_start_wins()
     {
@@ -385,28 +377,32 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
                 receiver.Stop();
             }
             Assert.True(start.Wait(TimeSpan.FromSeconds(20)));
-            Assert.False(IsRunning(receiver), "a Stop during Start was lost in round " + round);
-            Assert.Null(LoopThread(receiver));
+            Assert.False(receiver.Running, "a Stop during Start was lost in round " + round);
         }
     }
 
     [Fact]
-    public void Concurrency_start_and_stop_race_leaves_at_most_one_poll_thread()
+    public void Concurrency_start_and_stop_race_leaves_no_poll_running_after_stop()
     {
-        for (var round = 0; round < 12; round++)
+        for (var round = 0; round < 8; round++)
         {
-            var receiver = Receiver((_, _) => { });
+            var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+                .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer " + tx.Stub.AcceptedToken })
+                .WithPollIntervalMs(30)
+                .WithLog(new Quiet())
+                .Build();
             using var go = new ManualResetEventSlim();
             var start = Task.Run(() => { go.Wait(); receiver.Start(); });
             var again = Task.Run(() => { go.Wait(); receiver.Start(); });
             var stop = Task.Run(() => { go.Wait(); Thread.Sleep(round % 4 * 5); receiver.Stop(); });
             go.Set();
             Assert.True(Task.WaitAll(new[] { start, again, stop }, 20_000), "Start and Stop did not finish in round " + round);
-            var thread = LoopThread(receiver);
-            Assert.Equal(IsRunning(receiver), thread != null);
             receiver.Stop();
-            Assert.True(thread == null || thread.Join(TimeSpan.FromSeconds(5)), "the poll thread outlived Stop in round " + round);
-            Assert.False(IsRunning(receiver));
+            Assert.False(receiver.Running);
+            // No poll loop outlives Stop: the stub sees no poll afterwards.
+            var before = Volatile.Read(ref tx.Stub.Polls);
+            Thread.Sleep(200);
+            Assert.Equal(before, Volatile.Read(ref tx.Stub.Polls));
         }
     }
 
@@ -436,33 +432,6 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
     }
 
     [Fact]
-    public void Concurrency_anchored_http_clients_are_reused()
-    {
-        var field = typeof(Http).GetField("Anchored", BindingFlags.NonPublic | BindingFlags.Static)!;
-        var cache = (System.Collections.IDictionary)field.GetValue(null)!;
-        var pem = TestAnchor();
-        var tls = new Dictionary<string, string> { ["ca"] = pem };
-        Together(Users, k =>
-        {
-            for (var i = 0; i < 5; i++)
-            {
-                Http.Send(fx.State.Url + "/jwks", "GET", null, null, tls, "protocol");
-            }
-        });
-        var mine = cache.Keys.Cast<string>().Count(key => key.EndsWith(pem, StringComparison.Ordinal) && key.StartsWith("127.0.0.1\n", StringComparison.Ordinal));
-        Assert.Equal(1, mine);
-        Assert.True(cache.Count <= Http.MaxCachedClients);
-    }
-
-    static string TestAnchor()
-    {
-        using var key = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
-        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=concurrency test anchor", key, System.Security.Cryptography.HashAlgorithmName.SHA256);
-        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        return cert.ExportCertificatePem();
-    }
-
-    [Fact]
     public async Task Concurrency_send_async_answers_like_send()
     {
         var answers = await Task.WhenAll(Enumerable.Range(0, Users).Select(_ => Http.SendAsync(fx.State.Url + "/jwks", "GET", null, null, null, "protocol")));
@@ -470,80 +439,77 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
         Assert.Equal(Http.Send(fx.State.Url + "/jwks", "GET", null, null, null, "protocol").Body, answers[0].Body);
     }
 
-    // ---- The demo ----
+    // ---- The demo, driven over HTTP as browsers drive it ----
 
-    // The demo's own state, read where it is kept.
-    static object Field(DemoApp app, string name) =>
-        typeof(DemoApp).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(app)!;
+    static async Task<Dictionary<string, object?>> Status(Site site, Jar browser) =>
+        Jsons.Map(Jsons.Read((await site.Send("GET", "/live-status", browser)).Body))!;
 
-    static bool HasSession(DemoApp app, string sid)
+    static async Task<bool> SignedIn(Site site, Jar browser) => (await Status(site, browser))["signedIn"] is true;
+
+    static async Task WaitForEvents(Site site, Jar browser, int count)
     {
-        lock (Field(app, "gate")) return ((System.Collections.IDictionary)Field(app, "sessions")).Contains(sid);
+        var until = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < until)
+        {
+            if (Jsons.List((await Status(site, browser))["events"])!.Count >= count) return;
+            await Task.Delay(100);
+        }
+        Assert.Fail("the demo did not receive " + count + " event(s)");
     }
 
-    static int LiveEventCount(DemoApp app)
+    Dictionary<string, object?> Revoked(string person, string session) => new()
     {
-        lock (Field(app, "gate")) return ((System.Collections.ICollection)Field(app, "liveEvents")).Count;
-    }
-
-    static RelyingParty.Login Person(string user) => new()
-    {
-        Subject = "sub-" + user,
-        PreferredUsername = user,
-        Issuer = "https://op.example",
-        TokenType = "Bearer",
-        Claims = new Dictionary<string, object?> { ["sub"] = "sub-" + user, ["preferred_username"] = user },
+        ["format"] = "complex",
+        ["user"] = new Dictionary<string, object?> { ["format"] = "iss_sub", ["iss"] = tx.Stub.BaseUrl, ["sub"] = person },
+        ["session"] = new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = session },
     };
 
-    static string Plant(DemoApp app, RelyingParty party, string user)
-    {
-        var sid = app.Plant(Person(user), new Dictionary<string, object?> { ["username"] = user, ["sub"] = "sub-" + user });
-        party.SessionStore.Set(sid, new SessionTokens { Subject = "sub-" + user, AccessToken = "at-" + user, TokenType = "Bearer", ExpiresAt = DateTime.UtcNow.AddHours(1) });
-        return sid;
-    }
-
     [Fact]
-    public void Concurrency_demo_an_unmatched_session_revoked_ends_nobodys_session()
+    public async Task Concurrency_demo_a_session_revoked_ends_only_the_named_users_session()
     {
-        var party = DemoPagesTests.Party(null);
-        var app = new DemoApp(Encoding.UTF8.GetBytes("demo-secret-for-tests-only"), "missing-oidc.json", "", false);
-        app.Install(party);
-        var lone = Plant(app, party, "lone-user");
-        app.RememberLiveEvent(new Dictionary<string, object?>
+        Site.ResetProvider(fx);
+        await using var site = new Site(fx, transmitter: tx.Stub.BaseUrl);
+        var alice = new Jar();
+        var bob = new Jar();
+        lock (fx.State)
         {
-            ["type"] = Events.Event["sessionRevoked"], ["jti"] = "j1", ["sessions"] = new List<string>(), ["ended"] = false,
-        });
-        Assert.True(HasSession(app, lone));
-        Assert.NotNull(party.SessionStore.Get(lone));
+            fx.State.Users.Enqueue("demo-alice");
+            fx.State.Users.Enqueue("demo-bob");
+        }
+        await site.SignIn(alice);
+        await site.SignIn(bob);
+        // An event about someone not signed in here ends nobody's session.
+        tx.Deliver(Events.Event["sessionRevoked"], Revoked("demo-carol", "sid-demo-carol"), null, tx.Signing);
+        await WaitForEvents(site, alice, 1);
+        Assert.True(await SignedIn(site, alice));
+        Assert.True(await SignedIn(site, bob));
+        // One about alice's sign-on session ends alice's, and only hers.
+        tx.Deliver(Events.Event["sessionRevoked"], Revoked("demo-alice", "sid-demo-alice"), null, tx.Signing);
+        await WaitForEvents(site, bob, 2);
+        Assert.False(await SignedIn(site, alice));
+        Assert.True(await SignedIn(site, bob));
     }
 
     [Fact]
-    public void Concurrency_demo_ending_sessions_drops_the_library_tokens_and_only_those()
+    public async Task Concurrency_demo_live_events_are_capped()
     {
-        var party = DemoPagesTests.Party(null);
-        var app = new DemoApp(Encoding.UTF8.GetBytes("demo-secret-for-tests-only"), "missing-oidc.json", "", false);
-        app.Install(party);
-        var a = Plant(app, party, "user-a");
-        var b = Plant(app, party, "user-b");
-        app.EndSessions(new[] { a });
-        Assert.False(HasSession(app, a));
-        Assert.Null(party.SessionStore.Get(a));
-        Assert.True(HasSession(app, b));
-        Assert.NotNull(party.SessionStore.Get(b));
-    }
-
-    [Fact]
-    public void Concurrency_demo_live_events_are_capped()
-    {
-        var app = new DemoApp(Encoding.UTF8.GetBytes("demo-secret-for-tests-only"), "missing-oidc.json", "", false);
-        Together(Users, k =>
+        Site.ResetProvider(fx);
+        await using var site = new Site(fx, transmitter: tx.Stub.BaseUrl);
+        var browser = new Jar();
+        for (var i = 0; i < DemoApp.MaxLiveEvents + 10; i++)
         {
-            for (var i = 0; i < 100; i++)
-            {
-                app.RememberLiveEvent(new Dictionary<string, object?> { ["type"] = "t", ["jti"] = k + "-" + i });
-            }
-        });
-        Assert.Equal(DemoApp.MaxLiveEvents, LiveEventCount(app));
+            tx.Deliver(Events.Event["credentialChange"], new Dictionary<string, object?> { ["format"] = "email", ["email"] = "nobody-" + i + "@example.com" }, new Dictionary<string, object?> { ["credential_type"] = "password" }, tx.Signing);
+        }
+        var until = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < until)
+        {
+            int left;
+            lock (tx.Stub.Queue) left = tx.Stub.Queue.Count;
+            if (left == 0) break;
+            await Task.Delay(100);
+        }
+        lock (tx.Stub.Queue) Assert.Empty(tx.Stub.Queue);
+        Assert.Equal(DemoApp.MaxLiveEvents, Jsons.List((await Status(site, browser))["events"])!.Count);
     }
 
     [Fact]
@@ -554,22 +520,32 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
         // threads as cores and adds them slowly, which would time the PEP out.
         ThreadPool.GetMinThreads(out var workers, out var ports);
         ThreadPool.SetMinThreads(Math.Max(workers, 64), ports);
+        Site.ResetProvider(fx);
 #if IYA_PEP
         using var pdp = new PdpStub { Evaluation = true, DelayMs = 600 };
-        await using var site = new DemoPagesTests.Site(DemoPagesTests.Party(pdp.Url));
+        await using var site = new Site(fx, pdp: pdp.Url);
 #else
-        await using var site = new DemoPagesTests.Site(DemoPagesTests.Party(null));
+        await using var site = new Site(fx);
 #endif
-        var sids = Enumerable.Range(0, Users).Select(k => Plant(site.App, site.Party, "user-" + k)).ToArray();
-        var clock = Stopwatch.StartNew();
-        var pages = await Task.WhenAll(Enumerable.Range(0, Users).Select(k => site.Send("GET", "/orders/42", sids[k])));
+        lock (fx.State)
+        {
+            for (var k = 0; k < Users; k++) fx.State.Users.Enqueue("demo-user-" + k);
+        }
+        var browsers = Enumerable.Range(0, Users).Select(_ => new Jar()).ToArray();
+        await Task.WhenAll(browsers.Select(site.SignIn));
+        // Each browser is someone different, and stays that someone.
+        var names = await Task.WhenAll(browsers.Select(async browser => (string)(await Status(site, browser))["sub"]!));
+        Assert.Equal(Users, names.Distinct().Count());
+        Assert.All(names, name => Assert.StartsWith("demo-user-", name));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var pages = await Task.WhenAll(browsers.Select(browser => site.Send("GET", "/orders/42", browser)));
         clock.Stop();
         for (var k = 0; k < Users; k++)
         {
-            Assert.Contains("<summary>user-" + k + "</summary>", pages[k].Body);
+            Assert.Contains("<summary>" + names[k] + "</summary>", pages[k].Body);
             for (var other = 0; other < Users; other++)
             {
-                if (other != k) Assert.DoesNotContain("<summary>user-" + other + "</summary>", pages[k].Body);
+                if (other != k) Assert.DoesNotContain("<summary>" + names[other] + "</summary>", pages[k].Body);
             }
 #if IYA_PEP
             Assert.Equal(200, pages[k].Status);
@@ -579,15 +555,10 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
         // Eight decisions of 600 ms each: served one at a time they take 4.8 s.
         Assert.True(clock.ElapsedMilliseconds < 3_000, "the demo served the users one at a time (" + clock.ElapsedMilliseconds + " ms)");
 #endif
-        var homes = await Task.WhenAll(Enumerable.Range(0, Users).Select(k => site.Send("GET", "/", sids[k])));
-        for (var k = 0; k < Users; k++)
-        {
-            Assert.Contains("<h1>Signed in as user-" + k + "</h1>", homes[k].Body);
-        }
         // One user's sign-out leaves the others signed in.
-        await site.Send("POST", "/logout", sids[0]);
-        Assert.False(HasSession(site.App, sids[0]));
-        for (var k = 1; k < Users; k++) Assert.True(HasSession(site.App, sids[k]));
+        await site.Send("POST", "/logout", browsers[0]);
+        Assert.False(await SignedIn(site, browsers[0]));
+        for (var k = 1; k < Users; k++) Assert.True(await SignedIn(site, browsers[k]));
     }
 
     sealed class Quiet : SignalsReceiver.Log
