@@ -24,9 +24,19 @@ public sealed class RelyingParty
 #endif
     readonly ConcurrentDictionary<string, Login> logins = new();
     readonly List<string> algorithms;
-    List<Dictionary<string, object?>>? jwks;
+    // Published whole (never changed in place) and read once into a local.
+    volatile List<Dictionary<string, object?>>? jwks;
+    readonly object jwksGate = new();
     readonly Dictionary<string, long> usedCodes = new();
-    CachedCredentials? cached;
+    volatile CachedCredentials? cached;
+    readonly object credentialsGate = new();
+    // A refresh and a sign-out of one session take the same lock, so at most
+    // one refresh per session is in flight and a refresh never writes back a
+    // session that was removed while it ran. Striped, so the locks are bounded.
+    readonly object[] sessionGates = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+
+    object SessionGate(string sessionId) =>
+        sessionGates[(StringComparer.Ordinal.GetHashCode(sessionId) & int.MaxValue) % sessionGates.Length];
 
 #if IYA_PEP
     RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop, Pep? pep)
@@ -335,40 +345,62 @@ public sealed class RelyingParty
     public string SessionAccessToken(string sessionId)
     {
         var held = SessionStore.Get(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
-        if (held.ExpiresAt == null || held.ExpiresAt.Value > DateTime.UtcNow.AddSeconds(30)) return held.AccessToken;
-        if (!Text(held.RefreshToken))
+        if (Fresh(held)) return held.AccessToken;
+        // Single flight per session: one caller refreshes, and the others wait
+        // and then read what it stored. Without this, a provider that rotates
+        // refresh tokens answers every caller but the first invalid_grant, and
+        // each of those would sign the person out.
+        lock (SessionGate(sessionId))
         {
-            RemoveSession(sessionId);
-            throw new OidcError("session", "the session's access token has expired and there is no refresh token");
-        }
-        Login refreshed;
-        try
-        {
-            refreshed = Refresh(held.RefreshToken, new Login
+            held = SessionStore.Get(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
+            if (Fresh(held)) return held.AccessToken;
+            if (!Text(held.RefreshToken))
             {
-                Subject = held.Subject,
-                IdToken = held.IdToken,
-                TokenType = held.TokenType,
-                Scope = held.Scope,
-            });
+                RemoveSession(sessionId);
+                throw new OidcError("session", "the session's access token has expired and there is no refresh token");
+            }
+            Login refreshed;
+            try
+            {
+                refreshed = Refresh(held.RefreshToken, new Login
+                {
+                    Subject = held.Subject,
+                    IdToken = held.IdToken,
+                    TokenType = held.TokenType,
+                    Scope = held.Scope,
+                });
+            }
+            catch (OidcError err)
+            {
+                // Another process sharing the session store may have refreshed
+                // with the same (now spent) refresh token: its tokens win, and
+                // the session is kept.
+                var now = SessionStore.Get(sessionId);
+                if (now != null && now.RefreshToken != held.RefreshToken && Fresh(now)) return now.AccessToken;
+                RemoveSession(sessionId);
+                throw new OidcError("session", "the session's tokens could not be refreshed: " + err.Message, err, err.OauthError);
+            }
+            if (!Text(refreshed.Subject)) refreshed.Subject = held.Subject;
+            refreshed.SessionId = sessionId;
+            // Never resurrect: a session removed while the refresh ran (by a
+            // store shared with another process) stays removed.
+            if (SessionStore.Get(sessionId) == null) throw new OidcError("session", "the session ended while its tokens were refreshed");
+            SessionStore.Set(sessionId, Held(refreshed));
+            RememberSession(refreshed);
+            return refreshed.AccessToken;
         }
-        catch (OidcError err)
-        {
-            RemoveSession(sessionId);
-            throw new OidcError("session", "the session's tokens could not be refreshed: " + err.Message, err, err.OauthError);
-        }
-        if (!Text(refreshed.Subject)) refreshed.Subject = held.Subject;
-        refreshed.SessionId = sessionId;
-        SessionStore.Set(sessionId, Held(refreshed));
-        RememberSession(refreshed);
-        return refreshed.AccessToken;
     }
+
+    static bool Fresh(SessionTokens held) => held.ExpiresAt == null || held.ExpiresAt.Value > DateTime.UtcNow.AddSeconds(30);
 
     /// <summary>Forgets a session's tokens and the sign-in <see cref="DecideSession"/> reads.</summary>
     public void RemoveSession(string sessionId)
     {
-        SessionStore.Remove(sessionId);
-        logins.TryRemove(sessionId, out _);
+        lock (SessionGate(sessionId))
+        {
+            SessionStore.Remove(sessionId);
+            logins.TryRemove(sessionId, out _);
+        }
     }
 
     /// <summary>
@@ -508,15 +540,24 @@ public sealed class RelyingParty
     public Credentials ClientCredentials(string scope = "ssf.manage")
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (cached != null && cached.Scope == scope && cached.Until > now) return cached.Token;
-        var minted = CredentialsFrom(Token(new Dictionary<string, object?>
+        var current = cached;
+        if (current != null && current.Scope == scope && current.Until > now) return current.Token;
+        // One token request at a time; a caller that waited uses what the
+        // first one minted.
+        lock (credentialsGate)
         {
-            ["grant_type"] = "client_credentials",
-            ["scope"] = scope,
-        }));
-        var until = minted.ExpiresAt != null ? new DateTimeOffset(minted.ExpiresAt.Value).ToUnixTimeMilliseconds() - 30_000 : now + 60_000;
-        cached = new CachedCredentials(scope, minted, until);
-        return minted;
+            current = cached;
+            now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (current != null && current.Scope == scope && current.Until > now) return current.Token;
+            var minted = CredentialsFrom(Token(new Dictionary<string, object?>
+            {
+                ["grant_type"] = "client_credentials",
+                ["scope"] = scope,
+            }));
+            var until = minted.ExpiresAt != null ? new DateTimeOffset(minted.ExpiresAt.Value).ToUnixTimeMilliseconds() - 30_000 : now + 60_000;
+            cached = new CachedCredentials(scope, minted, until);
+            return minted;
+        }
     }
 
     public Dictionary<string, object?> UserInfo(string accessToken, string? expectedSub)
@@ -581,6 +622,7 @@ public sealed class RelyingParty
         {
             if (entry.Key != "algorithms") checks[entry.Key] = entry.Value;
         }
+        var used = (List<Dictionary<string, object?>>)checks["jwks"]!;
         try
         {
             return IdToken.Validate(token, checks);
@@ -588,17 +630,27 @@ public sealed class RelyingParty
         catch (OidcError err)
         {
             if (err.Code != "signature") throw;
-            jwks = null;
-            checks["jwks"] = Keys(true);
+            checks["jwks"] = Keys(true, used);
             return IdToken.Validate(token, checks);
         }
     }
 
-    List<Dictionary<string, object?>> Keys(bool force)
+    // The provider's keys, fetched once and shared. A forced refetch (an ID
+    // token whose signature did not verify) is single-flight: callers that
+    // saw the same stale set wait for one fetch, and one that arrives after
+    // another thread already refetched uses that set.
+    List<Dictionary<string, object?>> Keys(bool force, List<Dictionary<string, object?>>? stale = null)
     {
-        if (!force && jwks != null) return jwks;
-        jwks = IdToken.FetchJwks(Convert.ToString(metadata["jwks_uri"])!, Tls());
-        return jwks;
+        var current = jwks;
+        if (!force && current != null) return current;
+        lock (jwksGate)
+        {
+            current = jwks;
+            if (current != null && (!force || !ReferenceEquals(current, stale))) return current;
+            var fetched = IdToken.FetchJwks(Convert.ToString(metadata["jwks_uri"])!, Tls());
+            jwks = fetched;
+            return fetched;
+        }
     }
 
     Dictionary<string, object?> Token(Dictionary<string, object?> body)

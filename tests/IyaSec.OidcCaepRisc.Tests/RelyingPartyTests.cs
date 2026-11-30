@@ -51,7 +51,10 @@ public sealed class ProviderFixture : IDisposable
             catch { break; }
             _ = Task.Run(() =>
             {
-                try { Handle(ctx); }
+                // One request at a time against the stub's state: the stub's
+                // dictionaries are plain, and the concurrency tests sign in many
+                // users at once.
+                try { lock (State) Handle(ctx); }
                 catch (Exception err)
                 {
                     try
@@ -105,6 +108,7 @@ public sealed class ProviderFixture : IDisposable
 
     void Jwks(HttpListenerContext exchange, string text)
     {
+        State.JwksCalls += 1;
         Json(exchange, 200, new Dictionary<string, object?> { ["keys"] = new List<object?> { ProviderJwk } });
     }
 
@@ -178,9 +182,13 @@ public sealed class ProviderFixture : IDisposable
             Json(exchange, 400, new Dictionary<string, object?> { ["error"] = "invalid_request" });
             return;
         }
+        // A login_hint signs in that user (the concurrency tests sign in many);
+        // without one it is always user-1.
+        var hint = parameters.GetValueOrDefault("login_hint");
+        var user = string.IsNullOrEmpty(hint) ? "user-1" : hint;
         var row = new Dictionary<string, string>
         {
-            ["sub"] = "user-1", ["email"] = "user-1@example.com", ["sid"] = "sid-1",
+            ["sub"] = user, ["email"] = user + "@example.com", ["sid"] = string.IsNullOrEmpty(hint) ? "sid-1" : "sid-" + hint,
             ["nonce"] = parameters.GetValueOrDefault("nonce") ?? "", ["redirect"] = redirect, ["challenge"] = challenge,
             ["dpop_jkt"] = parameters.GetValueOrDefault("dpop_jkt") ?? "",
         };
@@ -207,6 +215,9 @@ public sealed class ProviderFixture : IDisposable
         var parameters = Form(text);
         var grant = parameters.GetValueOrDefault("grant_type") ?? "";
         State.TokenCalls += 1;
+        if (grant == "refresh_token") State.RefreshCalls += 1;
+        if (grant == "client_credentials") State.CredentialCalls += 1;
+        if (State.TokenDelayMs > 0) Thread.Sleep(State.TokenDelayMs);
         string? jkt = null;
         var proof = exchange.Request.Headers["DPoP"];
         if (proof != null)
@@ -242,6 +253,7 @@ public sealed class ProviderFixture : IDisposable
                 Json(exchange, 400, new Dictionary<string, object?> { ["error"] = "invalid_grant" });
                 return;
             }
+            if (State.RotateRefresh) State.Refresh.Remove(parameters.GetValueOrDefault("refresh_token") ?? "");
             var minted = TokenFor(row!);
             var claims = new Dictionary<string, object?>(State.Access[(string)minted["access_token"]!]);
             claims.Remove("nonce");
@@ -440,6 +452,12 @@ public sealed class ProviderFixture : IDisposable
         public string? ResourceNonce;
         public string? Jkt;
         public int TokenCalls;
+        // A refresh token is good once (rotation), as at most providers.
+        public bool RotateRefresh;
+        public int RefreshCalls;
+        public int CredentialCalls;
+        public int TokenDelayMs;
+        public int JwksCalls;
         public int TokenChallenges;
         public int ResourceChallenges;
         public int ParProofs;

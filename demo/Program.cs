@@ -59,42 +59,15 @@ else
     Console.Error.WriteLine("cannot read configuration: " + configPath);
 }
 
+// The relying party (and its Shared Signals receiver) is built once, before
+// the first request, so concurrent requests share one object and none of them
+// waits behind the provider's discovery. A failure is shown on the pages.
+application.Warm();
 using var listener = Listen(port);
 Console.WriteLine("oidc-caep-risc-csharp demo on port " + port);
 try
 {
-    while (listener.IsListening)
-    {
-        HttpListenerContext context;
-        try
-        {
-            context = listener.GetContext();
-        }
-        catch (HttpListenerException)
-        {
-            break;
-        }
-        catch (ObjectDisposedException)
-        {
-            break;
-        }
-        try
-        {
-            application.Route(context);
-        }
-        catch (Exception err)
-        {
-            Console.Error.WriteLine("demo: " + err);
-            try
-            {
-                application.Send(context.Response, 500, Page("Error", "<h1>Something went wrong</h1><p class=\"problem\">" + DemoApp.Logged + "</p><p><a href=\"/\">Home</a></p>"), "text/html; charset=utf-8", null);
-            }
-            catch (Exception)
-            {
-                try { context.Response.Abort(); } catch (Exception) { }
-            }
-        }
-    }
+    DemoServer.Serve(listener, application);
 }
 finally
 {
@@ -146,6 +119,59 @@ static (string? PublicUrl, string? Config) ParseArgs(string[] argv)
         }
     }
     return (publicUrl, config);
+}
+
+/// <summary>
+/// The demo's accept loop. Each request is handled on the thread pool, so
+/// several users are served at once, as in any web application; the
+/// application's shared state is under its own lock.
+/// </summary>
+public static class DemoServer
+{
+    public static void Serve(HttpListener listener, DemoApp application)
+    {
+        while (listener.IsListening)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = listener.GetContext();
+            }
+            catch (HttpListenerException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (InvalidOperationException)
+            {
+                break;
+            }
+            ThreadPool.UnsafeQueueUserWorkItem(_ => Handle(application, context), null);
+        }
+    }
+
+    static void Handle(DemoApp application, HttpListenerContext context)
+    {
+        try
+        {
+            application.Route(context);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: " + err);
+            try
+            {
+                application.Send(context.Response, 500, DemoSupport.Page("Error", "<h1>Something went wrong</h1><p class=\"problem\">" + DemoApp.Logged + "</p><p><a href=\"/\">Home</a></p>"), "text/html; charset=utf-8", null);
+            }
+            catch (Exception)
+            {
+                try { context.Response.Abort(); } catch (Exception) { }
+            }
+        }
+    }
 }
 
 static class DemoSupport
@@ -262,7 +288,9 @@ public sealed class DemoApp
     bool loaded;
     SignalsReceiver? receiver;
     string receiverState = "";
-    readonly List<(string Type, string? Jti)> liveEvents = new();
+    readonly Queue<(string Type, string? Jti)> liveEvents = new();
+    /// <summary>How many accepted events /live-status keeps; older ones are dropped.</summary>
+    public const int MaxLiveEvents = 200;
 
     public DemoApp(byte[] secret, string configPath, string publicUrl, bool publicGiven)
     {
@@ -284,7 +312,7 @@ public sealed class DemoApp
     // by comparing the request's own path or method string in this code (CodeQL cs/user-controlled-bypass).
     Dictionary<string, Action<HttpListenerContext>>? routes;
 
-    Dictionary<string, Action<HttpListenerContext>> Routes() => routes ??= new()
+    Dictionary<string, Action<HttpListenerContext>> Routes() => LazyInitializer.EnsureInitialized(ref routes, () => new Dictionary<string, Action<HttpListenerContext>>
     {
         ["GET /healthz"] = context => Send(context.Response, 200, "ok", "text/plain", null),
         ["GET /live-status"] = LiveStatus,
@@ -297,7 +325,7 @@ public sealed class DemoApp
         ["GET /attribute-protected"] = context => DecidePage(context, "read", "attribute-protected", "attr1", false, null),
         ["GET /orders/42"] = context => DecidePage(context, "read", "order", "42", true, "42"),
         ["POST /orders/42"] = context => DecidePage(context, "write", "order", "42", true, "42"),
-    };
+    })!;
 
     public void Route(HttpListenerContext context)
     {
@@ -472,25 +500,45 @@ public sealed class DemoApp
         Send(context.Response, 200, body, "application/json", null);
     }
 
-    // Every accepted event is remembered for /live-status. The receiver ends a
-    // session only when the event's IdP session id matches one it tracks; a
-    // session-revoked that matched none ends this demo's one local session.
-    void RememberLiveEvent(Dictionary<string, object?> signal)
+    // Every accepted event is remembered for /live-status, and every signed-in
+    // user sees the list. Ending sessions is the receiver's job: it ends only
+    // the sessions whose provider session, person or email the event names
+    // (onEndSessions below). An event that names none of them ends nothing,
+    // whoever happens to be signed in.
+    internal void RememberLiveEvent(Dictionary<string, object?> signal)
     {
         var type = Sprint(signal.GetValueOrDefault("type"));
         var jti = Sprint(signal.GetValueOrDefault("jti"));
-        string? only = null;
-        SignalsReceiver? current;
         lock (gate)
         {
-            liveEvents.Add((type, jti.Length == 0 ? null : jti));
-            current = receiver;
-            var matched = signal.GetValueOrDefault("sessions") is System.Collections.ICollection list && list.Count > 0;
-            if (type != Events.Event["sessionRevoked"] || matched || sessions.Count != 1) return;
-            only = sessions.Keys.First();
-            sessions.Remove(only);
+            liveEvents.Enqueue((type, jti.Length == 0 ? null : jti));
+            while (liveEvents.Count > MaxLiveEvents) liveEvents.Dequeue();
         }
-        if (only != null) current?.Untrack(only);
+    }
+
+    /// <summary>The receiver's onEndSessions: the demo's records and the library's tokens of exactly these sessions.</summary>
+    internal void EndSessions(IReadOnlyList<string> ids)
+    {
+        RelyingParty? party;
+        lock (gate)
+        {
+            foreach (var id in ids) sessions.Remove(id);
+            party = rp;
+        }
+        foreach (var id in ids) party?.RemoveSession(id);
+    }
+
+    /// <summary>Builds the relying party before the server listens. A failure is kept and shown on the pages.</summary>
+    public void Warm()
+    {
+        try
+        {
+            Open();
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: the relying party could not be built: " + err.Message);
+        }
     }
 
     void Login(HttpListenerContext context)
@@ -690,13 +738,7 @@ public sealed class DemoApp
         SignalsReceiver built;
         try
         {
-            built = SignalsReceiver.New(transmitter, (ids, _) =>
-            {
-                lock (gate)
-                {
-                    foreach (var id in ids) sessions.Remove(id);
-                }
-            })
+            built = SignalsReceiver.New(transmitter, (ids, _) => EndSessions(ids))
                 .WithTls(party.Tls())
                 .WithRelyingParty(party, "ssf.manage")
                 .WithDescription("oidc-caep-risc-csharp demo (" + Sprint(cfg.GetValueOrDefault("clientId")) + ")")
