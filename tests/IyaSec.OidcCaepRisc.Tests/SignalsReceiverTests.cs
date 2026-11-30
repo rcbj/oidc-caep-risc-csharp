@@ -45,7 +45,7 @@ public sealed class TransmitterFixture : IDisposable
             catch { break; }
             _ = Task.Run(() =>
             {
-                try { Handle(ctx); }
+                try { lock (Stub) Handle(ctx); }
                 catch (Exception err)
                 {
                     try

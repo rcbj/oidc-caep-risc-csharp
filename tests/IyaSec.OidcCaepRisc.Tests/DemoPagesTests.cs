@@ -91,7 +91,7 @@ public class DemoPagesTests
     }
 #endif
 
-    static RelyingParty Party(string? pdp)
+    internal static RelyingParty Party(string? pdp)
     {
         var config = new Dictionary<string, object?>
         {
@@ -159,7 +159,7 @@ public class DemoPagesTests
         return sid;
     }
 
-    sealed class Site : IAsyncDisposable
+    internal sealed class Site : IAsyncDisposable
     {
         readonly HttpListener listener = new();
         public DemoApp App { get; }
@@ -173,7 +173,8 @@ public class DemoPagesTests
             App = new DemoApp(Encoding.UTF8.GetBytes("demo-secret-for-tests-only"), "missing-oidc.json", "", false);
             App.Install(party);
             Url = Listen(listener);
-            _ = Task.Run(Accept);
+            // The demo's own accept loop, which serves requests concurrently.
+            _ = Task.Factory.StartNew(() => DemoServer.Serve(listener, App), TaskCreationOptions.LongRunning);
         }
 
         public async Task<(int Status, string Body, string? Location)> Send(string method, string path, string? sid = null)
@@ -192,21 +193,9 @@ public class DemoPagesTests
             App.Shutdown();
             await Task.CompletedTask;
         }
-
-        async Task Accept()
-        {
-            while (true)
-            {
-                HttpListenerContext ctx;
-                try { ctx = await listener.GetContextAsync(); }
-                catch { break; }
-                try { App.Route(ctx); }
-                catch { try { ctx.Response.Abort(); } catch (Exception) { } }
-            }
-        }
     }
 
-    static string Listen(HttpListener listener)
+    internal static string Listen(HttpListener listener)
     {
         for (var attempt = 0; attempt < 20; attempt++)
         {

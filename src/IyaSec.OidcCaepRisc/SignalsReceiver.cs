@@ -48,6 +48,14 @@ public sealed class SignalsReceiver
     readonly object wake = new();
     Task<bool>? inflight;
     Thread? loopThread;
+    // Start and Stop are one state machine under this lock. Every Stop bumps
+    // the epoch; a Start that sees the epoch move while it was discovering
+    // the stream (a Stop during Start) does not start polling, and a poll
+    // loop runs only while the epoch it was started in is current, so a
+    // quick Stop and Start never leaves two loops.
+    readonly object lifecycle = new();
+    int epoch;
+    bool starting;
 
     SignalsReceiver(Builder builder)
     {
@@ -118,52 +126,104 @@ public sealed class SignalsReceiver
         party?.RemoveSession(localId);
     }
 
+    /// <summary>
+    /// Adds a handler for an event type (<c>*</c> for every type). Safe to call
+    /// from any thread, before or after <see cref="Start"/>; a handler added
+    /// while an event is being handled sees the next one.
+    /// </summary>
     public SignalsReceiver On(string eventType, Action<Dictionary<string, object?>> handler)
     {
-        if (!handlers.TryGetValue(eventType, out var list))
+        lock (handlers)
         {
-            list = new List<Action<Dictionary<string, object?>>>();
-            handlers[eventType] = list;
+            if (!handlers.TryGetValue(eventType, out var list))
+            {
+                list = new List<Action<Dictionary<string, object?>>>();
+                handlers[eventType] = list;
+            }
+            list.Add(handler);
         }
-        list.Add(handler);
         return this;
     }
 
+    /// <summary>
+    /// Discovers the transmitter, creates or finds the stream, and starts the
+    /// poll thread. Safe to call from several threads: one starts, the others
+    /// return at once. A <see cref="Stop"/> that arrives while this runs wins,
+    /// and no poll thread is left running.
+    /// </summary>
     public void Start()
     {
-        if (running) return;
-        config = Discover();
-        Jwks(true);
-        stream = EnsureStream();
-        var delivery = Map(stream.GetValueOrDefault("delivery"));
-        if (delivery == null || delivery.GetValueOrDefault("endpoint_url") is not string)
+        int mine;
+        lock (lifecycle)
         {
-            throw new OidcError("ssf", "the stream has no poll endpoint_url");
+            if (running || starting) return;
+            starting = true;
+            mine = epoch;
         }
-        running = true;
-        RememberPepStream(stream);
-        ReportPepStream();
-        ApplicationAdded();
-        foreach (var live in index.Live()) SubjectAdded(live);
-        var delivered = Jsons.List(stream.GetValueOrDefault("events_delivered")) ?? new List<object?>();
-        log.Info("ssf: polling stream " + stream.GetValueOrDefault("stream_id") + " at " + delivery["endpoint_url"] + ", delivering " + delivered.Count + " event type(s)");
-        loopThread = new Thread(Loop) { IsBackground = true, Name = "ssf-poll" };
-        loopThread.Start();
+        try
+        {
+            var discovered = Discover();
+            lock (lifecycle)
+            {
+                if (epoch != mine) return;
+                config = discovered;
+            }
+            Jwks(true);
+            var created = EnsureStream();
+            var delivery = Map(created.GetValueOrDefault("delivery"));
+            if (delivery == null || delivery.GetValueOrDefault("endpoint_url") is not string)
+            {
+                throw new OidcError("ssf", "the stream has no poll endpoint_url");
+            }
+            lock (lifecycle)
+            {
+                if (epoch != mine) return;
+                stream = created;
+                running = true;
+            }
+            RememberPepStream(created);
+            ReportPepStream();
+            ApplicationAdded();
+            foreach (var live in index.Live()) SubjectAdded(live);
+            var delivered = Jsons.List(created.GetValueOrDefault("events_delivered")) ?? new List<object?>();
+            lock (lifecycle)
+            {
+                if (epoch != mine || !running) return;
+                log.Info("ssf: polling stream " + created.GetValueOrDefault("stream_id") + " at " + delivery["endpoint_url"] + ", delivering " + delivered.Count + " event type(s)");
+                var thread = new Thread(() => Loop(mine)) { IsBackground = true, Name = "ssf-poll" };
+                loopThread = thread;
+                thread.Start();
+            }
+        }
+        finally
+        {
+            lock (lifecycle) starting = false;
+        }
     }
 
-    /// <summary>Stops polling and waits until the background poll has finished.</summary>
+    /// <summary>Stops polling and waits until the background poll has finished. Safe at any time, during <see cref="Start"/> included.</summary>
     public void Stop()
     {
-        running = false;
+        Thread? thread;
+        lock (lifecycle)
+        {
+            epoch++;
+            running = false;
+            thread = loopThread;
+            loopThread = null;
+        }
         ReportPepDown();
         lock (wake) Monitor.PulseAll(wake);
-        var thread = loopThread;
         if (thread != null && thread != Thread.CurrentThread)
         {
             thread.Join(TimeSpan.FromSeconds(20));
-            if (loopThread == thread) loopThread = null;
         }
     }
+
+    /// <summary>Whether the poll thread is running.</summary>
+    public bool Running => running;
+
+    bool Current(int mine) => running && Volatile.Read(ref epoch) == mine;
 
     public bool PollOnce()
     {
@@ -192,9 +252,9 @@ public sealed class SignalsReceiver
         }
     }
 
-    void Loop()
+    void Loop(int mine)
     {
-        while (running)
+        while (Current(mine))
         {
             var delay = pollIntervalMs;
             try
@@ -206,11 +266,11 @@ public sealed class SignalsReceiver
                 log.Warn("ssf: poll failed: " + err.Message);
                 delay = Math.Min(pollIntervalMs * 4, 60_000);
             }
-            if (!running) return;
+            if (!Current(mine)) return;
             if (delay <= 0) continue;
             lock (wake)
             {
-                if (running) Monitor.Wait(wake, TimeSpan.FromMilliseconds(delay));
+                if (Current(mine)) Monitor.Wait(wake, TimeSpan.FromMilliseconds(delay));
             }
         }
     }
@@ -358,8 +418,11 @@ public sealed class SignalsReceiver
                 }
             }
             var called = new List<Action<Dictionary<string, object?>>>();
-            if (handlers.TryGetValue(eventType, out var typed)) called.AddRange(typed);
-            if (handlers.TryGetValue("*", out var star)) called.AddRange(star);
+            lock (handlers)
+            {
+                if (handlers.TryGetValue(eventType, out var typed)) called.AddRange(typed);
+                if (handlers.TryGetValue("*", out var star)) called.AddRange(star);
+            }
             foreach (var handler in called)
             {
                 try

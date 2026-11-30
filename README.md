@@ -59,6 +59,20 @@ When DPoP is in use, a proof (`typ` `dpop+jwt`, the public `jwk`, `jti`, `htm`, 
 
 `rp.Complete(query, request, sessionId)` keeps the sign-in's tokens in `rp.SessionStore` under `sessionId`, or under a new handle when none is given (`login.SessionId` either way). `rp.SessionAccessToken(sessionId)` returns a valid access token: the cached one while it has more than 30 seconds left, otherwise one obtained with the refresh token (with a DPoP proof when DPoP is in use), and the cache is updated. An unknown session, an expired one with no refresh token, or a failed refresh removes the entry and throws `OidcError` with code `session`. `rp.RemoveSession(sessionId)` clears an entry; a receiver built `WithRelyingParty(rp)` also clears the entries of sessions it ends (a CAEP `session-revoked`) and of `Untrack`. The default store is `MemorySessionTokenStore`; set `rp.SessionStore` to an `ISessionTokenStore` of your own for a store shared across processes.
 
+## Thread safety
+
+Build **one `RelyingParty` and one `SignalsReceiver` per process** and share them across every request thread. Each user's state is keyed by your session id, never held in the shared objects.
+
+| Object | Shared across threads? | |
+|---|---|---|
+| `RelyingParty` | Yes | `Authorize`, `Complete`, `SessionAccessToken`, `RemoveSession`, `Refresh`, `ClientCredentials`, `UserInfo`, `Decide` and `DecideSession` may run at once. An authorization code is accepted once, whichever thread presents it. |
+| `SessionAccessToken` | Yes | One refresh per session is in flight; the other callers wait and get the refreshed token, so a provider that rotates refresh tokens never signs a user out. A refresh never writes back a session removed while it ran. |
+| `SessionIndex` | Yes | Every member takes one lock. |
+| `MemorySessionTokenStore` | Yes | Per process. Several processes need a shared `ISessionTokenStore`; refreshes are then single-flight per process, and a refresh that loses to another process keeps that process's tokens. |
+| `SignalsReceiver` | Yes | `Track`, `Untrack`, `On`, `PollOnce`, `Start` and `Stop` may run at once. Concurrent `Start` calls start one poll thread; a `Stop` during `Start` wins. |
+| `Http` | Yes | One shared client, plus one per `tlsCa` and host, reused for every call. `Send` blocks the calling thread for the exchange (the `RelyingParty` API is synchronous); `SendAsync` holds no thread. In ASP.NET Core, call the synchronous API from a handler that may block, or wrap it in `Task.Run`. |
+| `Transaction`, `Login` | No | Values for one sign-in. Keep a transaction per browser (in its session), not in a shared field. |
+
 ## The iya-sts trust chain (`tlsCa`)
 
 `tlsCa` in `demo/oidc.json` (default `generated/idp-ca.pem`, relative to `demo/`) names the iya-sts TLS listener CA trust chain. The install script, `python3 scripts/configure_iya_sts.py`, fetches the whole chain iya-sts publishes at `GET /tls/server-certificate` (leaf, TLS Issuing CA, Intermediate, Root; the chain the handshake presents when that is missing), writes it to that file, and prints the path, the anchor's subject and its SHA-256. The library reads every PEM block of the file as its trust store.

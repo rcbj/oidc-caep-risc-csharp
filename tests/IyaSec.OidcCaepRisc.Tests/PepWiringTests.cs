@@ -275,6 +275,8 @@ sealed class PdpStub : IDisposable
     public string Url { get; }
     public bool Evaluation { get; set; } = true;
     public int Evaluations;
+    /// <summary>How long an evaluation is held, so the concurrency tests can see requests overlap.</summary>
+    public int DelayMs { get; set; }
 
     public PdpStub()
     {
@@ -348,6 +350,7 @@ sealed class PdpStub : IDisposable
         if (path == "/access/v1/evaluation")
         {
             Interlocked.Increment(ref Evaluations);
+            if (DelayMs > 0) Thread.Sleep(DelayMs);
             ProviderFixture.Json(ctx, 200, new Dictionary<string, object?> { ["decision"] = Evaluation });
             return;
         }
