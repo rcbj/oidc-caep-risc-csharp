@@ -90,7 +90,7 @@ public sealed class TransmitterFixture : IDisposable
             }
             Interlocked.Increment(ref Stub.Proofs);
         }
-        else if (Stub.Authorization != "Bearer app-token" && path != "/.well-known/ssf-configuration" && !path.StartsWith("/jwks", StringComparison.Ordinal))
+        else if (Stub.Authorization != "Bearer " + Stub.AcceptedToken && path != "/.well-known/ssf-configuration" && !path.StartsWith("/jwks", StringComparison.Ordinal))
         {
             ProviderFixture.Json(exchange, 401, new Dictionary<string, object?> { ["error"] = "invalid_token" });
             return;
@@ -143,6 +143,7 @@ public sealed class TransmitterFixture : IDisposable
         }
         if (path.StartsWith("/ssf/poll/", StringComparison.Ordinal))
         {
+            Interlocked.Increment(ref Stub.Polls);
             var body = string.IsNullOrEmpty(text) ? new Dictionary<string, object?>() : Jsons.Map(Jsons.Read(text))!;
             if (Jsons.List(body.GetValueOrDefault("ack")) is { } ack)
             {
@@ -205,6 +206,9 @@ public sealed class TransmitterFixture : IDisposable
         public string VerifyState = "";
         public int VerifyStatus;
         public string? DpopToken;
+        // The bearer token every call but discovery and keys must carry.
+        public string AcceptedToken = "app-token";
+        public int Polls;
         public string? Nonce;
         public int Challenges;
         public int Proofs;

@@ -505,7 +505,7 @@ public sealed class DemoApp
     // the sessions whose provider session, person or email the event names
     // (onEndSessions below). An event that names none of them ends nothing,
     // whoever happens to be signed in.
-    internal void RememberLiveEvent(Dictionary<string, object?> signal)
+    void RememberLiveEvent(Dictionary<string, object?> signal)
     {
         var type = Sprint(signal.GetValueOrDefault("type"));
         var jti = Sprint(signal.GetValueOrDefault("jti"));
@@ -517,7 +517,7 @@ public sealed class DemoApp
     }
 
     /// <summary>The receiver's onEndSessions: the demo's records and the library's tokens of exactly these sessions.</summary>
-    internal void EndSessions(IReadOnlyList<string> ids)
+    void EndSessions(IReadOnlyList<string> ids)
     {
         RelyingParty? party;
         lock (gate)
@@ -867,35 +867,6 @@ public sealed class DemoApp
         if (cookies == null) return "";
         var cookie = cookies[name];
         return cookie?.Value ?? "";
-    }
-
-    // A planted sign-in for tests. The session id is the login's when it already has one.
-    internal string Plant(RelyingParty.Login login, IReadOnlyDictionary<string, object?>? userinfo = null)
-    {
-        var sid = string.IsNullOrEmpty(login.SessionId) ? Codec.RandomToken() : login.SessionId;
-        login.SessionId = sid;
-        Dictionary<string, object?>? copy = null;
-        if (userinfo != null)
-        {
-            copy = new Dictionary<string, object?>();
-            foreach (var entry in userinfo) copy[entry.Key] = entry.Value;
-        }
-        lock (gate)
-        {
-            sessions[sid] = new Session(login, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 8 * 3600) { Userinfo = copy };
-        }
-        return sid;
-    }
-
-    // Skips reading a configuration file. Tests install a relying party they built.
-    internal void Install(RelyingParty party)
-    {
-        lock (gate)
-        {
-            rp = party;
-            loaded = true;
-            rpErr = null;
-        }
     }
 
     public void Shutdown()

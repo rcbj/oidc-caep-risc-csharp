@@ -35,6 +35,7 @@ The section is off unless it is present. JSON members are camelCase. An unknown 
 | `heartbeatIntervalMs` | 30000 | How often the PEP tells the PDP it is alive. |
 | `decisionRecords` | true | Decision records are queued for the PDP. |
 | `permitCacheMs` | 0, at most 60000 | A central PEP may cache a Permit this long. Forbidden in `local`. |
+| `permitCacheMaxEntries` | 10000, from 1 to 1000000 | The most Permits the central cache holds; the least recently used is evicted first, and expired ones are swept. |
 | `signals` | this library's `signals` | When false, the PEP polls for policy changes itself. |
 | `timeoutMs` | 10000, at least 100 | The PDP call timeout. |
 | `tlsCa` | this library's PEM `tlsCa`, when the section omits it | Trust for the PDP. A path is not copied; inline PEM is. |

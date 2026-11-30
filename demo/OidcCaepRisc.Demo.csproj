@@ -16,9 +16,4 @@
   <ItemGroup Condition="'$(IyaPep)' == 'true'">
     <PackageReference Include="IyaSec.IyaPep" Version="$(IyaPepVersion)" />
   </ItemGroup>
-  <ItemGroup>
-    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
-      <_Parameter1>IyaSec.OidcCaepRisc.Tests</_Parameter1>
-    </AssemblyAttribute>
-  </ItemGroup>
 </Project>

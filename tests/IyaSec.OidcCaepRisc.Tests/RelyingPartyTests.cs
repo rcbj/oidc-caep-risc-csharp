@@ -143,6 +143,11 @@ public sealed class ProviderFixture : IDisposable
             token = "";
         }
         State.Access.TryGetValue(token, out var claims);
+        if (claims != null && State.UserInfoExtra.Count > 0)
+        {
+            claims = new Dictionary<string, object?>(claims);
+            foreach (var entry in State.UserInfoExtra) claims[entry.Key] = entry.Value;
+        }
         Json(exchange, claims == null ? 401 : 200, claims ?? new Dictionary<string, object?> { ["error"] = "invalid_token" });
     }
 
@@ -184,7 +189,10 @@ public sealed class ProviderFixture : IDisposable
         }
         // A login_hint signs in that user (the concurrency tests sign in many);
         // without one it is always user-1.
+        // The next person in Users signs in (the demo tests sign in several
+        // browsers), else the one a login_hint names, else user-1.
         var hint = parameters.GetValueOrDefault("login_hint");
+        if (State.Users.Count > 0) hint = State.Users.Dequeue();
         var user = string.IsNullOrEmpty(hint) ? "user-1" : hint;
         var row = new Dictionary<string, string>
         {
@@ -322,6 +330,7 @@ public sealed class ProviderFixture : IDisposable
         };
         if (State.NoAtHash) payload.Remove("at_hash");
         if (State.Acr != null) payload["acr"] = State.Acr;
+        foreach (var entry in State.IdTokenExtra) payload[entry.Key] = entry.Value;
         if (State.Jkt != null) State.Bound[access] = State.Jkt;
         var token = IdTokenOf(payload, State.Corrupt);
         State.Refresh[refresh] = row;
@@ -454,6 +463,9 @@ public sealed class ProviderFixture : IDisposable
         public int TokenCalls;
         // A refresh token is good once (rotation), as at most providers.
         public bool RotateRefresh;
+        public readonly Queue<string> Users = new();
+        public readonly Dictionary<string, object?> UserInfoExtra = new();
+        public readonly Dictionary<string, object?> IdTokenExtra = new();
         public int RefreshCalls;
         public int CredentialCalls;
         public int TokenDelayMs;
