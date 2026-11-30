@@ -549,6 +549,11 @@ public class ConcurrencyTests : IClassFixture<ProviderFixture>, IClassFixture<Tr
     [Fact]
     public async Task Concurrency_demo_serves_users_in_parallel_and_each_sees_their_own_session()
     {
+        // The demo's handlers and the PDP stub's both block a pool thread for
+        // the length of a decision; a small CI runner starts with as many pool
+        // threads as cores and adds them slowly, which would time the PEP out.
+        ThreadPool.GetMinThreads(out var workers, out var ports);
+        ThreadPool.SetMinThreads(Math.Max(workers, 64), ports);
 #if IYA_PEP
         using var pdp = new PdpStub { Evaluation = true, DelayMs = 600 };
         await using var site = new DemoPagesTests.Site(DemoPagesTests.Party(pdp.Url));
