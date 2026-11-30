@@ -469,6 +469,25 @@ def _errors_of(body):
     return [str(item) for item in errors]
 
 
+def apply_existing(api, plan, base):
+    """Sends the plan's `exists` calls for an application that is already registered.
+
+    A single-valued attribute that `/applications/add` does not take (such as
+    oauthIdTokenSignedResponseAlg) is SET instead, as the Rust script does;
+    without this a second run against the same iya-sts stopped there.
+    """
+    for call in plan:
+        if call["when"] != "exists":
+            continue
+        added = api(call["path"][len(f"{base}/admin-api"):], call["body"])
+        errors = " ".join(_errors_of(added["body"]))
+        if not added["body"].get("ok") and "not one of the" in errors and call["path"].endswith("/applications/add"):
+            added = api("/applications/set", call["body"])
+            errors = " ".join(_errors_of(added["body"]))
+        if not added["body"].get("ok") and "already" not in errors.lower():
+            raise RuntimeError(f"{call['why']}: refused: {json.dumps(added['body'])[:400]}")
+
+
 def _mint_admin_token(base, ca, secret, scope="admin:read admin:write"):
     import base64
     form = f"grant_type=client_credentials&scope={quote(scope)}&resource={quote(base + '/admin-api', safe='')}"
@@ -778,13 +797,7 @@ def main(argv=None):
         if minted:
             raise RuntimeError(f"{files['clientId']} already exists, and {files['secretFile']} is missing. This script does not rotate the client secret. Restore that file, or set a new secret on the application, then re-run.")
         print(f"{files['clientId']} is already registered; adding the demo's values. The client secret is unchanged.")
-        for call in plan:
-            if call["when"] != "exists":
-                continue
-            added = api(call["path"][len(f"{base}/admin-api"):], call["body"])
-            errors = " ".join(_errors_of(added["body"]))
-            if not added["body"].get("ok") and "already" not in errors.lower():
-                raise RuntimeError(f"{call['why']}: refused: {json.dumps(added['body'])[:400]}")
+        apply_existing(api, plan, base)
     else:
         raise RuntimeError(f"iya-sts refused to create {files['clientId']}: {json.dumps(created['body'])[:500]}")
     for call in plan:

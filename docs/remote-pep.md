@@ -3,7 +3,22 @@
 
 # The embedded PEP
 
-A `pep` section makes this relying party an embedded policy enforcement point for one iya-sts application. The PEP itself is the package `IyaSec.IyaPep` 0.1.0 (namespace `IyaSec.IyaPep`). This library only wires it: OpenID Connect uses the provider's issuer and this client's `clientId`, and `IyaSec.IyaPep` asks the PDP and evaluates. The Docker image builds that package from [iya-pep-csharp](https://github.com/rcbj/iya-pep-csharp) commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692` (`dotnet pack -p:IsPackable=true`). This library does not publish it. The tests require the package; a missing package fails the image build.
+A `pep` section makes this relying party an embedded policy enforcement point for one iya-sts application. The PEP itself is the package `IyaSec.IyaPep` 0.1.0 (namespace `IyaSec.IyaPep`). This library only wires it: OpenID Connect uses the provider's issuer and this client's `clientId`, and `IyaSec.IyaPep` asks the PDP and evaluates.
+
+## Building with the PEP
+
+The PEP is optional, as the Rust crate's `pep` feature is:
+
+- **A plain build has no PEP.** `dotnet build` needs nothing beyond nuget.org. A configuration with a `pep` section is refused when the relying party is created: `pep is configured, and this build has no embedded PEP (build IyaSec.OidcCaepRisc with -p:IyaPep=true; see docs/remote-pep.md)`. A `pep: null` is no section. `RelyingParty.PepBuilt` says which build this is.
+- **`-p:IyaPep=true` builds it in** (the `IYA_PEP` constant, `Directory.Build.props`), against `IyaSec.IyaPep` packed from [iya-pep-csharp](https://github.com/rcbj/iya-pep-csharp) at the commit `iya-pep.commit` names. The pin is a full SHA, never a branch.
+
+  ```sh
+  sh scripts/pack_iya_pep.sh iya-pep.commit /nupkg
+  dotnet build -p:IyaPep=true
+  ```
+
+  `nuget.config` lets `IyaSec.IyaPep` come only from `/nupkg`, never from nuget.org.
+- **The images and the release build with it.** The test image runs the suite twice: with the PEP, where none of its tests is skipped, and then without it, where a `pep` section must be refused. The demo image is built with the PEP. `publish.yml` packs `IyaSec.IyaPep` the same way and packs this library with `-p:IyaPep=true`. The package carries `IyaSec.IyaPep.dll` in its own `lib` folder rather than depending on a package nuget.org does not serve.
 
 The section is off unless it is present. JSON members are camelCase. An unknown member is refused (`pep.<name> is not a setting`). `name` and `assertionKey` are required. `pdpUrl` defaults to the provider's issuer. `application` defaults to `clientId`.
 

@@ -12,7 +12,9 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\src\IyaSec.OidcCaepRisc\IyaSec.OidcCaepRisc.csproj" />
-    <PackageReference Include="IyaSec.IyaPep" Version="0.1.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(IyaPep)' == 'true'">
+    <PackageReference Include="IyaSec.IyaPep" Version="$(IyaPepVersion)" />
   </ItemGroup>
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">

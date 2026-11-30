@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+// Compiled only with the embedded PEP (-p:IyaPep=true), as the Rust crate's
+// `pep` feature.
+#if IYA_PEP
+
 using IyaSec.IyaPep;
 
 namespace IyaSec.Oidc;
@@ -194,3 +198,4 @@ public static class PepWiring
 
     static string Text(object? value) => value == null ? "" : Convert.ToString(value) ?? "";
 }
+#endif

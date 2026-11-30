@@ -8,7 +8,7 @@ The license is the MIT License in `LICENSE`. A pull request merged into `main` p
 
 .NET 10. Cryptography is the base class library: RSA PKCS#1, RSA-PSS, and ECDSA P-1363. EdDSA and Ed25519 are not verified. Mutual-TLS client certificates are not sent.
 
-A `pep` section, off unless present, wires `IyaSec.IyaPep` 0.1.0 (`PepWiring`). The image builds that package from `https://github.com/rcbj/iya-pep-csharp` commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692` in both the test stage and the demo build stage (`dotnet pack -p:IsPackable=true -o /nupkg`, `nuget.config` source `/nupkg`). This repository does not publish that package. The assertion key is compared with `SigningKey.PemThumbprint` and must not be the `private_key_jwt` key, the DPoP key, or the Shared Signals TLS client key. `docs/remote-pep.md`.
+A `pep` section, off unless present, wires `IyaSec.IyaPep` 0.1.0 (`PepWiring`). The PEP is optional (`-p:IyaPep=true`, `IYA_PEP`, `Directory.Build.props`); without it a `pep` section is refused. `scripts/pack_iya_pep.sh` packs `IyaSec.IyaPep` from the commit `iya-pep.commit` names into `/nupkg` (`nuget.config` source) in the test stage, the demo build stage and `publish.yml`; the test stage runs the suite with and then without the PEP. The released package carries `IyaSec.IyaPep.dll` (`PrivateAssets="all"`). The assertion key is compared with `SigningKey.PemThumbprint` and must not be the `private_key_jwt` key, the DPoP key, or the Shared Signals TLS client key. `docs/remote-pep.md`.
 
 ## Layout
 
