@@ -122,9 +122,13 @@ public class DemoFlowTests : IClassFixture<ProviderFixture>
 
     static void HtmlCounts(string html, int decisions, int allowed, int refused)
     {
-        Assert.Contains("<th>decisions</th><td>" + decisions + "</td>", html);
-        Assert.Contains("<th>allowed</th><td>" + allowed + "</td>", html);
-        Assert.Contains("<th>refused</th><td>" + refused + "</td>", html);
+        Assert.Contains("<th>Decisions</th><td>" + decisions + "</td>", html);
+        Assert.Contains("<th>Allowed</th><td>" + allowed + "</td>", html);
+        Assert.Contains("<th>Denied</th><td>" + refused + "</td>", html);
+        Assert.Contains("id=\"pep-decisions\"", html);
+        Assert.Contains("id=\"pep-cached-policy\"", html);
+        Assert.Contains("id=\"pep-the-pep\"", html);
+        Assert.Contains("id=\"pep-control-plane\"", html);
     }
 
     static async Task Ready(Site site, Jar browser)
