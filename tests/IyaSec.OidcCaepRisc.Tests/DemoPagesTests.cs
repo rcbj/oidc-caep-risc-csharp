@@ -92,6 +92,10 @@ public class DemoPagesTests : IClassFixture<ProviderFixture>
         Assert.Contains("<h1>Signed in as oidc-demo-user</h1>", home.Body);
         Assert.DoesNotContain("<h1>Signed in as other</h1>", home.Body);
         Assert.DoesNotContain("<h1>Signed in as opaque-sub</h1>", home.Body);
+        Assert.Contains("role=\"tablist\"", home.Body);
+        Assert.Contains(">Identity</a>", home.Body);
+        Assert.Contains("CAEP &amp; RISC events", home.Body);
+        Assert.Contains(">Policy enforcement</a>", home.Body);
         Assert.Contains("<summary>oidc-demo-user</summary>", home.Body);
         var status = await site.Send("GET", "/live-status", browser);
         var doc = Jsons.Map(Jsons.Read(status.Body))!;
@@ -181,7 +185,7 @@ sealed class Site : IAsyncDisposable
     public DemoApp App { get; }
     public string Url { get; }
 
-    public Site(ProviderFixture provider, string? pdp = null, string? transmitter = null)
+    public Site(ProviderFixture provider, string? pdp = null, string? transmitter = null, string pepMode = "central")
     {
         Url = DemoPagesTests.Listen(listener);
         dir = Directory.CreateTempSubdirectory("oidc-demo-").FullName;
@@ -205,7 +209,7 @@ sealed class Site : IAsyncDisposable
             config["pep"] = new Dictionary<string, object?>
             {
                 ["name"] = "pep-demo",
-                ["mode"] = "central",
+                ["mode"] = pepMode,
                 ["assertionKey"] = key,
                 ["pdpUrl"] = pdp,
                 ["application"] = ProviderFixture.Client,

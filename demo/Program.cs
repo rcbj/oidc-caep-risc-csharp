@@ -322,6 +322,7 @@ public sealed class DemoApp
         ["GET /login"] = Login,
         ["GET /callback"] = Callback,
         ["POST /logout"] = Logout,
+        ["POST /signals/verify"] = VerifySignals,
         ["GET /attribute-protected"] = context => DecidePage(context, "read", "attribute-protected", "attr1", false, null),
         ["GET /orders/42"] = context => DecidePage(context, "read", "order", "42", true, "42"),
         ["POST /orders/42"] = context => DecidePage(context, "write", "order", "42", true, "42"),
@@ -408,10 +409,19 @@ public sealed class DemoApp
                 if (row.Item2.Length == 0) continue;
                 rows += "<tr><th>" + Web(row.Item1) + "</th><td>" + Web(row.Item2) + "</td></tr>";
             }
-            var body = "<h1>Signed in as " + Web(who ?? "") + "</h1><table class=\"facts\">" + rows
+            var identity = "<table class=\"facts\">" + rows
                 + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them."
                 + (tokens.Length == 0 ? "" : " Tokens: " + Web(tokens) + ".") + "</small></p><p><small>Shared Signals: "
                 + Web(State()) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
+            var tab = TabOf(context.Request.QueryString["tab"]);
+            var panel = tab switch
+            {
+                "events" => EventsPanel(context.Request.QueryString["verify"]),
+                "pep" => PolicyPanel(party),
+                _ => identity,
+            };
+            var body = "<h1>Signed in as " + Web(who ?? "") + "</h1>" + SectionTabs(tab)
+                + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + panel + "</div>";
             Send(context.Response, 200, Page("Signed in", body, who), "text/html; charset=utf-8", null);
             return;
         }
@@ -427,6 +437,133 @@ public sealed class DemoApp
             + ". It sends the browser to the authorization endpoint (Authorization Code, PKCE S256) and takes the tokens on the back channel.</p><p class=\"buttons\"><a class=\"button primary\" href=\"/login\">Sign in with OpenID Connect</a></p>";
         Send(context.Response, 200, Page("Sign in", signedOut), "text/html; charset=utf-8", null);
     }
+
+    static string TabOf(string? asked) => asked is "events" or "pep" ? asked : "identity";
+
+    string SectionTabs(string active)
+    {
+        int count;
+        lock (gate) count = liveEvents.Count;
+        var shown = count == 0 ? "" : count.ToString(CultureInfo.InvariantCulture);
+        var events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+            + TabLink("identity", "Identity", active)
+            + TabLink("events", events, active)
+            + TabLink("pep", "Policy enforcement", active)
+            + "</nav>";
+    }
+
+    static string TabLink(string id, string label, string active)
+    {
+        var selected = id == active ? "true" : "false";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+    }
+
+    // The events tab: a real form posts to the receiver's Verify, and each accepted event is a log row.
+    string EventsPanel(string? verify)
+    {
+        List<(string Type, string? Jti)> items;
+        string state;
+        lock (gate)
+        {
+            items = liveEvents.ToList();
+            state = receiverState;
+        }
+        var notice = verify switch
+        {
+            "sent" => "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>",
+            "refused" => "<p class=\"problem\">The transmitter refused the verification request.</p>",
+            _ => "",
+        };
+        var list = "";
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            var jti = string.IsNullOrEmpty(items[i].Jti) ? "" : "<p><small>jti " + Web(items[i].Jti!) + "</small></p>";
+            list += "<li class=\"log-item\"><p>" + Web(items[i].Type) + "</p>" + jti + "</li>";
+        }
+        if (list.Length == 0) list = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+        return notice + "<p><small>Shared Signals: " + Web(state) + "</small></p>"
+            + "<form id=\"verify-form\" method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>"
+            + "<ul class=\"log\" id=\"log\">" + list + "</ul>";
+    }
+
+    void VerifySignals(HttpListenerContext context)
+    {
+        var (_, sess) = SessionOf(context.Request);
+        if (sess?.Login == null)
+        {
+            Redirect(context.Response, 303, "/", Array.Empty<string>());
+            return;
+        }
+        SignalsReceiver? current;
+        lock (gate) current = receiver;
+        var outcome = "refused";
+        if (current != null)
+        {
+            try
+            {
+                current.Verify("demo-" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+                outcome = "sent";
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine("ssf: verification request refused: " + err.Message);
+            }
+        }
+        Redirect(context.Response, 303, "/?tab=events&verify=" + outcome, Array.Empty<string>());
+    }
+
+    // The same public PEP status /live-status reports. Missing counters are left out.
+    string PolicyPanel(RelyingParty? party)
+    {
+#if IYA_PEP
+        var reported = PepWiring.StatusDict(party?.Pep());
+#else
+        Dictionary<string, object?>? reported = null;
+#endif
+        if (reported == null)
+            return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        return "<h2>Policy enforcement</h2><table class=\"facts\">" + FactRows(reported) + "</table>";
+    }
+
+    static readonly string[] StatusKeys =
+    {
+        "name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount",
+        "decisions", "allowed", "refused", "denied", "unavailable", "undischargeable",
+        "recordsQueued", "eventsReceived", "syncToken", "eventStream", "lastError",
+        "keyThumbprint", "pdpUrl", "protocolVersion", "catalogueToken",
+        "catalogueSubjectProperties", "pulls", "pullFailures", "heartbeats", "heartbeatFailures",
+        "enabled", "why", "configured",
+    };
+
+    static string FactRows(IReadOnlyDictionary<string, object?> status)
+    {
+        var rows = new StringBuilder();
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in StatusKeys)
+        {
+            if (!status.ContainsKey(key)) continue;
+            used.Add(key);
+            rows.Append(FactRow(key, status[key]));
+        }
+        foreach (var pair in status)
+        {
+            if (used.Contains(pair.Key)) continue;
+            rows.Append(FactRow(pair.Key, pair.Value));
+        }
+        return rows.ToString();
+    }
+
+    static string FactRow(string key, object? value) =>
+        "<tr><th>" + Web(key) + "</th><td>" + Web(FactText(value)) + "</td></tr>";
+
+    static string FactText(object? value) => value switch
+    {
+        null => "",
+        string text => text,
+        bool bit => bit ? "true" : "false",
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
+    };
 
     // GET /live-status: the sign-in and the Shared Signals events this process has
     // accepted, for scripts/live_iya_sts.py. It never carries a token or an ID Token.
