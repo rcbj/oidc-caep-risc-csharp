@@ -118,7 +118,7 @@ class TrustChainTests(unittest.TestCase):
         config = Path(demo.name) / "oidc.json"
         config.write_text(json.dumps({
             "metadataUrl": origin + "/.well-known/openid-configuration",
-            "client_id": "oidc-caep-risc-demo",
+            "client_id": "oidc-caep-risc-csharp-demo",
             "clientSecret": "file:generated/client-secret",
             "redirectUri": "http://localhost:3000/callback",
             "scopes": "openid profile",
