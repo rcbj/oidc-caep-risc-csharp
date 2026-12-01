@@ -12,7 +12,7 @@ namespace IyaSec.OidcCaepRisc.Tests;
 
 public sealed class ProviderFixture : IDisposable
 {
-    public const string Client = "oidc-caep-risc-demo";
+    public const string Client = "oidc-caep-risc-csharp-demo";
     public const string Secret = "test-secret";
     public const string Scopes = "openid profile email offline_access ssf.read ssf.manage";
     public RSA ProviderKeys { get; } = RSA.Create(2048);
