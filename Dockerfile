@@ -13,19 +13,31 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates && rm -rf /var/lib/apt/lists/*
+# IyaSec.IyaPep is packed here from the commit iya-pep.commit names (scripts/pack_iya_pep.sh). A missing
+# package fails this build. The suite runs twice: with the embedded PEP (-p:IyaPep=true), where the PEP
+# tests run and none skips, and then without it, where a pep section must be refused.
+COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
+RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
 WORKDIR /src
 COPY . .
-RUN dotnet test --nologo && python3 -m unittest discover -s scripts -p 'test_*.py' -v
+RUN dotnet test --nologo -p:IyaPep=true \
+ && find . -type d \( -name bin -o -name obj \) -prune -exec rm -rf {} + \
+ && dotnet test --nologo \
+ && python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 # The compile step sees only the sources, so a new trust chain or demo/oidc.json rebuilds no binary.
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
+RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
 WORKDIR /src
+COPY nuget.config Directory.Build.props ./
 COPY src src
 COPY demo/OidcCaepRisc.Demo.csproj demo/Program.cs demo/
-RUN dotnet publish demo/OidcCaepRisc.Demo.csproj -c Release -o /out --nologo -p:UseAppHost=false
+RUN dotnet publish demo/OidcCaepRisc.Demo.csproj -c Release -o /out --nologo -p:UseAppHost=false -p:IyaPep=true
 
 # The runtime without the demo: python3 and openssl for the scripts (trust_chain.py reads certificate
 # names with openssl).

@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+#if IYA_PEP
+using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.Oidc;
 
@@ -15,17 +19,38 @@ public sealed class RelyingParty
     readonly Dictionary<string, object?> metadata;
     readonly JwsCrypto.Material? key;
     readonly Dpop? dpop;
+#if IYA_PEP
+    readonly Pep? pep;
+#endif
+    readonly ConcurrentDictionary<string, Login> logins = new();
     readonly List<string> algorithms;
-    List<Dictionary<string, object?>>? jwks;
+    // Published whole (never changed in place) and read once into a local.
+    volatile List<Dictionary<string, object?>>? jwks;
+    readonly object jwksGate = new();
     readonly Dictionary<string, long> usedCodes = new();
-    CachedCredentials? cached;
+    volatile CachedCredentials? cached;
+    readonly object credentialsGate = new();
+    // A refresh and a sign-out of one session take the same lock, so at most
+    // one refresh per session is in flight and a refresh never writes back a
+    // session that was removed while it ran. Striped, so the locks are bounded.
+    readonly object[] sessionGates = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
 
+    object SessionGate(string sessionId) =>
+        sessionGates[(StringComparer.Ordinal.GetHashCode(sessionId) & int.MaxValue) % sessionGates.Length];
+
+#if IYA_PEP
+    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop, Pep? pep)
+#else
     RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop)
+#endif
     {
         this.config = config;
         this.metadata = metadata;
         this.key = key;
         this.dpop = dpop;
+#if IYA_PEP
+        this.pep = pep;
+#endif
         algorithms = Discovery.IdTokenAlgorithms(Jsons.List(metadata.GetValueOrDefault("id_token_signing_alg_values_supported")),
             config.GetValueOrDefault("idTokenSignedResponseAlg") == null ? null : Convert.ToString(config["idTokenSignedResponseAlg"]),
             Strings(config.GetValueOrDefault("idTokenSigningAlgs")));
@@ -114,11 +139,40 @@ public sealed class RelyingParty
                 throw new OidcError("discovery", "the provider requires pushed authorization requests and has no pushed_authorization_request_endpoint");
             }
         }
-        var dpop = DpopFor(config, metadata);
-        JwsCrypto.Material? key = Text(config.GetValueOrDefault("privateKeyPem"))
-            ? JwsCrypto.LoadPrivateKey(Convert.ToString(config["privateKeyPem"])!, config.GetValueOrDefault("privateKeyAlg") == null ? "RS256" : Convert.ToString(config["privateKeyAlg"])!)
-            : null;
-        return new RelyingParty(config, metadata, key, dpop);
+        Dpop? dpop = null;
+#if IYA_PEP
+        Pep? pep = null;
+#else
+        // Refused rather than ignored, as the Rust crate without its `pep`
+        // feature: an application that asked for a PEP never runs without one.
+        if (config.GetValueOrDefault("pep") != null)
+        {
+            throw new OidcError("config", PepNotBuilt);
+        }
+#endif
+        try
+        {
+            dpop = DpopFor(config, metadata);
+            JwsCrypto.Material? key = Text(config.GetValueOrDefault("privateKeyPem"))
+                ? JwsCrypto.LoadPrivateKey(Convert.ToString(config["privateKeyPem"])!, config.GetValueOrDefault("privateKeyAlg") == null ? "RS256" : Convert.ToString(config["privateKeyAlg"])!)
+                : null;
+#if IYA_PEP
+            pep = PepWiring.Build(config, metadata, dpop);
+            var party = new RelyingParty(config, metadata, key, dpop, pep);
+            pep?.Start();
+#else
+            var party = new RelyingParty(config, metadata, key, dpop);
+#endif
+            return party;
+        }
+        catch
+        {
+#if IYA_PEP
+            try { pep?.Close(); } catch (Exception) { }
+#endif
+            dpop?.Dispose();
+            throw;
+        }
     }
 
     // dpop auto: proofs when the provider advertises ES256 in dpop_signing_alg_values_supported.
@@ -277,6 +331,7 @@ public sealed class RelyingParty
         var login = LoginFrom(tokens, claims);
         login.SessionId = Text(sessionId) ? sessionId! : Codec.RandomToken();
         SessionStore.Set(login.SessionId, Held(login));
+        RememberSession(login);
         return login;
     }
 
@@ -290,36 +345,120 @@ public sealed class RelyingParty
     public string SessionAccessToken(string sessionId)
     {
         var held = SessionStore.Get(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
-        if (held.ExpiresAt == null || held.ExpiresAt.Value > DateTime.UtcNow.AddSeconds(30)) return held.AccessToken;
-        if (!Text(held.RefreshToken))
+        if (Fresh(held)) return held.AccessToken;
+        // Single flight per session: one caller refreshes, and the others wait
+        // and then read what it stored. Without this, a provider that rotates
+        // refresh tokens answers every caller but the first invalid_grant, and
+        // each of those would sign the person out.
+        lock (SessionGate(sessionId))
         {
-            SessionStore.Remove(sessionId);
-            throw new OidcError("session", "the session's access token has expired and there is no refresh token");
-        }
-        Login refreshed;
-        try
-        {
-            refreshed = Refresh(held.RefreshToken, new Login
+            held = SessionStore.Get(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
+            if (Fresh(held)) return held.AccessToken;
+            if (!Text(held.RefreshToken))
             {
-                Subject = held.Subject,
-                IdToken = held.IdToken,
-                TokenType = held.TokenType,
-                Scope = held.Scope,
-            });
+                RemoveSession(sessionId);
+                throw new OidcError("session", "the session's access token has expired and there is no refresh token");
+            }
+            Login refreshed;
+            try
+            {
+                refreshed = Refresh(held.RefreshToken, new Login
+                {
+                    Subject = held.Subject,
+                    IdToken = held.IdToken,
+                    TokenType = held.TokenType,
+                    Scope = held.Scope,
+                });
+            }
+            catch (OidcError err)
+            {
+                // Another process sharing the session store may have refreshed
+                // with the same (now spent) refresh token: its tokens win, and
+                // the session is kept.
+                var now = SessionStore.Get(sessionId);
+                if (now != null && now.RefreshToken != held.RefreshToken && Fresh(now)) return now.AccessToken;
+                RemoveSession(sessionId);
+                throw new OidcError("session", "the session's tokens could not be refreshed: " + err.Message, err, err.OauthError);
+            }
+            if (!Text(refreshed.Subject)) refreshed.Subject = held.Subject;
+            refreshed.SessionId = sessionId;
+            // Never resurrect: a session removed while the refresh ran (by a
+            // store shared with another process) stays removed.
+            if (SessionStore.Get(sessionId) == null) throw new OidcError("session", "the session ended while its tokens were refreshed");
+            SessionStore.Set(sessionId, Held(refreshed));
+            RememberSession(refreshed);
+            return refreshed.AccessToken;
         }
-        catch (OidcError err)
-        {
-            SessionStore.Remove(sessionId);
-            throw new OidcError("session", "the session's tokens could not be refreshed: " + err.Message, err, err.OauthError);
-        }
-        if (!Text(refreshed.Subject)) refreshed.Subject = held.Subject;
-        refreshed.SessionId = sessionId;
-        SessionStore.Set(sessionId, Held(refreshed));
-        return refreshed.AccessToken;
     }
 
-    /// <summary>Forgets a session's tokens (sign-out, or a CAEP session-revoked).</summary>
-    public void RemoveSession(string sessionId) => SessionStore.Remove(sessionId);
+    static bool Fresh(SessionTokens held) => held.ExpiresAt == null || held.ExpiresAt.Value > DateTime.UtcNow.AddSeconds(30);
+
+    /// <summary>Forgets a session's tokens and the sign-in <see cref="DecideSession"/> reads.</summary>
+    public void RemoveSession(string sessionId)
+    {
+        lock (SessionGate(sessionId))
+        {
+            SessionStore.Remove(sessionId);
+            logins.TryRemove(sessionId, out _);
+        }
+    }
+
+    /// <summary>
+    /// The refusal of a <c>pep</c> section by a build without the embedded PEP
+    /// (the Rust crate's <c>pep</c> feature is <c>-p:IyaPep=true</c> here).
+    /// </summary>
+    public const string PepNotBuilt = "pep is configured, and this build has no embedded PEP (build IyaSec.OidcCaepRisc with -p:IyaPep=true; see docs/remote-pep.md)";
+
+    /// <summary>Whether this build carries the embedded PEP (<c>-p:IyaPep=true</c>).</summary>
+#if IYA_PEP
+    public const bool PepBuilt = true;
+#else
+    public const bool PepBuilt = false;
+#endif
+
+#if IYA_PEP
+    /// <summary>The embedded PEP, or null when the configuration has no pep section.</summary>
+    public Pep? Pep() => pep;
+
+    /// <summary>
+    /// Asks the PEP. No section is Unavailable (<c>no pep section is configured</c>), never a Permit.
+    /// UserInfo is laid over the ID token claims; the subject id stays username, else
+    /// preferred_username, else sub.
+    /// </summary>
+    public Decision Decide(Login? login, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
+    {
+        if (pep == null) return Decision.Unavailable("no pep section is configured");
+        return pep.Decide(PepWiring.SubjectWithUserinfo(login, userinfo), access);
+    }
+
+    /// <summary>
+    /// The decision for a remembered sign-in. A missing session is Deny (<c>no signed-in session</c>)
+    /// and the PDP is not asked, including when no PEP is configured.
+    /// </summary>
+    public Decision DecideSession(string sessionId, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
+    {
+        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(sessionId, out var login))
+        {
+            return Decision.Deny("no signed-in session");
+        }
+        return Decide(login, access, userinfo);
+    }
+#endif
+
+    /// <summary>Keeps a sign-in so <see cref="DecideSession"/> can find it. The session id is <see cref="Login.SessionId"/>.</summary>
+    public void RememberSession(Login login)
+    {
+        if (string.IsNullOrEmpty(login.SessionId)) return;
+        logins[login.SessionId] = login;
+    }
+
+    /// <summary>Stops the PEP's background thread. The DPoP key is left in place.</summary>
+    public void Stop()
+    {
+#if IYA_PEP
+        pep?.Stop();
+#endif
+    }
 
     /// <summary>
     /// One request to a resource server with an access token: <c>Authorization: DPoP</c> and a
@@ -401,15 +540,24 @@ public sealed class RelyingParty
     public Credentials ClientCredentials(string scope = "ssf.manage")
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (cached != null && cached.Scope == scope && cached.Until > now) return cached.Token;
-        var minted = CredentialsFrom(Token(new Dictionary<string, object?>
+        var current = cached;
+        if (current != null && current.Scope == scope && current.Until > now) return current.Token;
+        // One token request at a time; a caller that waited uses what the
+        // first one minted.
+        lock (credentialsGate)
         {
-            ["grant_type"] = "client_credentials",
-            ["scope"] = scope,
-        }));
-        var until = minted.ExpiresAt != null ? new DateTimeOffset(minted.ExpiresAt.Value).ToUnixTimeMilliseconds() - 30_000 : now + 60_000;
-        cached = new CachedCredentials(scope, minted, until);
-        return minted;
+            current = cached;
+            now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (current != null && current.Scope == scope && current.Until > now) return current.Token;
+            var minted = CredentialsFrom(Token(new Dictionary<string, object?>
+            {
+                ["grant_type"] = "client_credentials",
+                ["scope"] = scope,
+            }));
+            var until = minted.ExpiresAt != null ? new DateTimeOffset(minted.ExpiresAt.Value).ToUnixTimeMilliseconds() - 30_000 : now + 60_000;
+            cached = new CachedCredentials(scope, minted, until);
+            return minted;
+        }
     }
 
     public Dictionary<string, object?> UserInfo(string accessToken, string? expectedSub)
@@ -474,6 +622,7 @@ public sealed class RelyingParty
         {
             if (entry.Key != "algorithms") checks[entry.Key] = entry.Value;
         }
+        var used = (List<Dictionary<string, object?>>)checks["jwks"]!;
         try
         {
             return IdToken.Validate(token, checks);
@@ -481,17 +630,27 @@ public sealed class RelyingParty
         catch (OidcError err)
         {
             if (err.Code != "signature") throw;
-            jwks = null;
-            checks["jwks"] = Keys(true);
+            checks["jwks"] = Keys(true, used);
             return IdToken.Validate(token, checks);
         }
     }
 
-    List<Dictionary<string, object?>> Keys(bool force)
+    // The provider's keys, fetched once and shared. A forced refetch (an ID
+    // token whose signature did not verify) is single-flight: callers that
+    // saw the same stale set wait for one fetch, and one that arrives after
+    // another thread already refetched uses that set.
+    List<Dictionary<string, object?>> Keys(bool force, List<Dictionary<string, object?>>? stale = null)
     {
-        if (!force && jwks != null) return jwks;
-        jwks = IdToken.FetchJwks(Convert.ToString(metadata["jwks_uri"])!, Tls());
-        return jwks;
+        var current = jwks;
+        if (!force && current != null) return current;
+        lock (jwksGate)
+        {
+            current = jwks;
+            if (current != null && (!force || !ReferenceEquals(current, stale))) return current;
+            var fetched = IdToken.FetchJwks(Convert.ToString(metadata["jwks_uri"])!, Tls());
+            jwks = fetched;
+            return fetched;
+        }
     }
 
     Dictionary<string, object?> Token(Dictionary<string, object?> body)

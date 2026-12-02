@@ -12,7 +12,7 @@ namespace IyaSec.OidcCaepRisc.Tests;
 
 public sealed class ProviderFixture : IDisposable
 {
-    public const string Client = "oidc-caep-risc-demo";
+    public const string Client = "oidc-caep-risc-csharp-demo";
     public const string Secret = "test-secret";
     public const string Scopes = "openid profile email offline_access ssf.read ssf.manage";
     public RSA ProviderKeys { get; } = RSA.Create(2048);
@@ -51,7 +51,10 @@ public sealed class ProviderFixture : IDisposable
             catch { break; }
             _ = Task.Run(() =>
             {
-                try { Handle(ctx); }
+                // One request at a time against the stub's state: the stub's
+                // dictionaries are plain, and the concurrency tests sign in many
+                // users at once.
+                try { lock (State) Handle(ctx); }
                 catch (Exception err)
                 {
                     try
@@ -105,6 +108,7 @@ public sealed class ProviderFixture : IDisposable
 
     void Jwks(HttpListenerContext exchange, string text)
     {
+        State.JwksCalls += 1;
         Json(exchange, 200, new Dictionary<string, object?> { ["keys"] = new List<object?> { ProviderJwk } });
     }
 
@@ -139,6 +143,11 @@ public sealed class ProviderFixture : IDisposable
             token = "";
         }
         State.Access.TryGetValue(token, out var claims);
+        if (claims != null && State.UserInfoExtra.Count > 0)
+        {
+            claims = new Dictionary<string, object?>(claims);
+            foreach (var entry in State.UserInfoExtra) claims[entry.Key] = entry.Value;
+        }
         Json(exchange, claims == null ? 401 : 200, claims ?? new Dictionary<string, object?> { ["error"] = "invalid_token" });
     }
 
@@ -178,9 +187,16 @@ public sealed class ProviderFixture : IDisposable
             Json(exchange, 400, new Dictionary<string, object?> { ["error"] = "invalid_request" });
             return;
         }
+        // A login_hint signs in that user (the concurrency tests sign in many);
+        // without one it is always user-1.
+        // The next person in Users signs in (the demo tests sign in several
+        // browsers), else the one a login_hint names, else user-1.
+        var hint = parameters.GetValueOrDefault("login_hint");
+        if (State.Users.Count > 0) hint = State.Users.Dequeue();
+        var user = string.IsNullOrEmpty(hint) ? "user-1" : hint;
         var row = new Dictionary<string, string>
         {
-            ["sub"] = "user-1", ["email"] = "user-1@example.com", ["sid"] = "sid-1",
+            ["sub"] = user, ["email"] = user + "@example.com", ["sid"] = string.IsNullOrEmpty(hint) ? "sid-1" : "sid-" + hint,
             ["nonce"] = parameters.GetValueOrDefault("nonce") ?? "", ["redirect"] = redirect, ["challenge"] = challenge,
             ["dpop_jkt"] = parameters.GetValueOrDefault("dpop_jkt") ?? "",
         };
@@ -207,6 +223,9 @@ public sealed class ProviderFixture : IDisposable
         var parameters = Form(text);
         var grant = parameters.GetValueOrDefault("grant_type") ?? "";
         State.TokenCalls += 1;
+        if (grant == "refresh_token") State.RefreshCalls += 1;
+        if (grant == "client_credentials") State.CredentialCalls += 1;
+        if (State.TokenDelayMs > 0) Thread.Sleep(State.TokenDelayMs);
         string? jkt = null;
         var proof = exchange.Request.Headers["DPoP"];
         if (proof != null)
@@ -242,6 +261,7 @@ public sealed class ProviderFixture : IDisposable
                 Json(exchange, 400, new Dictionary<string, object?> { ["error"] = "invalid_grant" });
                 return;
             }
+            if (State.RotateRefresh) State.Refresh.Remove(parameters.GetValueOrDefault("refresh_token") ?? "");
             var minted = TokenFor(row!);
             var claims = new Dictionary<string, object?>(State.Access[(string)minted["access_token"]!]);
             claims.Remove("nonce");
@@ -310,6 +330,7 @@ public sealed class ProviderFixture : IDisposable
         };
         if (State.NoAtHash) payload.Remove("at_hash");
         if (State.Acr != null) payload["acr"] = State.Acr;
+        foreach (var entry in State.IdTokenExtra) payload[entry.Key] = entry.Value;
         if (State.Jkt != null) State.Bound[access] = State.Jkt;
         var token = IdTokenOf(payload, State.Corrupt);
         State.Refresh[refresh] = row;
@@ -440,6 +461,15 @@ public sealed class ProviderFixture : IDisposable
         public string? ResourceNonce;
         public string? Jkt;
         public int TokenCalls;
+        // A refresh token is good once (rotation), as at most providers.
+        public bool RotateRefresh;
+        public readonly Queue<string> Users = new();
+        public readonly Dictionary<string, object?> UserInfoExtra = new();
+        public readonly Dictionary<string, object?> IdTokenExtra = new();
+        public int RefreshCalls;
+        public int CredentialCalls;
+        public int TokenDelayMs;
+        public int JwksCalls;
         public int TokenChallenges;
         public int ResourceChallenges;
         public int ParProofs;

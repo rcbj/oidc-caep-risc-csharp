@@ -108,6 +108,17 @@ public static class Config
             ssf = new Dictionary<string, object?> { ["transmitter"] = transmitter };
             if (Truthy(ssfDoc.GetValueOrDefault("pollIntervalMs"))) ssf["pollIntervalMs"] = ssfDoc["pollIntervalMs"];
         }
+        if (ssfDoc != null && ssfDoc.ContainsKey("addSubjects"))
+        {
+            if (ssfDoc["addSubjects"] is not bool) throw new OidcError("config", "ssf.addSubjects must be true or false");
+            ssf ??= new Dictionary<string, object?>();
+            ssf["addSubjects"] = ssfDoc["addSubjects"];
+        }
+        if (ssfDoc != null && Truthy(ssfDoc.GetValueOrDefault("clientKey")))
+        {
+            ssf ??= new Dictionary<string, object?>();
+            ssf["clientKey"] = KeyValue(Convert.ToString(ssfDoc["clientKey"])!, baseDir, "the Shared Signals TLS client key");
+        }
         var output = new Dictionary<string, object?>();
         if (issuer != null) output["issuer"] = issuer;
         if (metadataUrl != null) output["metadataUrl"] = metadataUrl;
@@ -133,6 +144,10 @@ public static class Config
             if (doc.TryGetValue(name, out var value) && value != null) output[name] = value;
         }
         if (Truthy(doc.GetValueOrDefault("dpopKey"))) output["dpopKey"] = KeyValue(Convert.ToString(doc["dpopKey"])!, baseDir, "the DPoP key");
+        if (doc.ContainsKey("pep") && doc["pep"] != null)
+        {
+            output["pep"] = Jsons.Map(doc["pep"]) ?? throw new OidcError("config", "pep must be an object");
+        }
         return ApplyDefaults(output);
     }
 
@@ -204,6 +219,15 @@ public static class Config
         if (acrText.Length > 0) output["acrValues"] = acrText;
         else output.Remove("acrValues");
         if (!Truthy(output.GetValueOrDefault("privateKeyAlg"))) output["privateKeyAlg"] = "RS256";
+        if (output.ContainsKey("pep"))
+        {
+            if (output["pep"] == null) output.Remove("pep");
+            else output["pep"] = Jsons.Map(output["pep"]) ?? throw new OidcError("config", "pep must be an object");
+        }
+        if (Jsons.Map(output.GetValueOrDefault("ssf")) is { } ssfOut && ssfOut.ContainsKey("addSubjects") && ssfOut["addSubjects"] is not bool)
+        {
+            throw new OidcError("config", "ssf.addSubjects must be true or false");
+        }
         return output;
     }
 

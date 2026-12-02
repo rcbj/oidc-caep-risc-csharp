@@ -3,9 +3,14 @@
 
 namespace IyaSec.Oidc;
 
-/// <summary>Which local sessions belong to which person and which provider session.</summary>
+/// <summary>
+/// Which local sessions belong to which person and which provider session. Safe
+/// to share: request threads add and remove while the receiver's poll thread
+/// finds, and every member takes one lock.
+/// </summary>
 public sealed class SessionIndex
 {
+    readonly object gate = new();
     readonly Dictionary<string, Dictionary<string, object?>> sessions = new();
     readonly int max;
 
@@ -14,9 +19,17 @@ public sealed class SessionIndex
         max = maxSessions;
     }
 
-    public void Add(IReadOnlyDictionary<string, object?> session)
+    /// <summary>Stores the session. Returns the previous record for that local id, or null.</summary>
+    public Dictionary<string, object?>? Add(IReadOnlyDictionary<string, object?> session)
+    {
+        lock (gate) return AddHeld(session);
+    }
+
+    Dictionary<string, object?>? AddHeld(IReadOnlyDictionary<string, object?> session)
     {
         var localId = Convert.ToString(session.GetValueOrDefault("local_id")) ?? "";
+        Dictionary<string, object?>? previous = null;
+        if (sessions.TryGetValue(localId, out var existing)) previous = Copy(existing);
         if (sessions.Count >= max && !sessions.ContainsKey(localId))
         {
             var now = NowSec();
@@ -31,9 +44,58 @@ public sealed class SessionIndex
         foreach (var entry in session) stored[entry.Key] = entry.Value;
         if (stored.GetValueOrDefault("email") is string email) stored["email"] = email.ToLowerInvariant();
         sessions[localId] = stored;
+        return previous;
     }
 
-    public void Remove(string localId) => sessions.Remove(localId);
+    /// <summary>Drops one local session and returns what it was, or null when it was not tracked.</summary>
+    public Dictionary<string, object?>? Remove(string localId)
+    {
+        lock (gate)
+        {
+            if (!sessions.Remove(localId, out var gone)) return null;
+            return Copy(gone);
+        }
+    }
+
+    /// <summary>The number of sessions held, expired ones included.</summary>
+    public int Count
+    {
+        get
+        {
+            lock (gate) return sessions.Count;
+        }
+    }
+
+    /// <summary>Live sessions, oldest first. Expired ones are dropped.</summary>
+    public List<Dictionary<string, object?>> Live()
+    {
+        lock (gate) return LiveHeld();
+    }
+
+    List<Dictionary<string, object?>> LiveHeld()
+    {
+        var now = NowSec();
+        var output = new List<Dictionary<string, object?>>();
+        foreach (var key in sessions.Keys.ToList())
+        {
+            if (!sessions.TryGetValue(key, out var value)) continue;
+            var expires = value.GetValueOrDefault("expires_at");
+            if (expires != null && Stamp(expires) <= now)
+            {
+                sessions.Remove(key);
+                continue;
+            }
+            output.Add(Copy(value));
+        }
+        return output;
+    }
+
+    static Dictionary<string, object?> Copy(Dictionary<string, object?> session)
+    {
+        var copy = new Dictionary<string, object?>();
+        foreach (var entry in session) copy[entry.Key] = entry.Value;
+        return copy;
+    }
 
     public List<string> ByPerson(string person) => Find(session => person.Equals(session.GetValueOrDefault("person")));
 
@@ -59,6 +121,11 @@ public sealed class SessionIndex
     }
 
     List<string> Find(Func<Dictionary<string, object?>, bool> match)
+    {
+        lock (gate) return FindHeld(match);
+    }
+
+    List<string> FindHeld(Func<Dictionary<string, object?>, bool> match)
     {
         var now = NowSec();
         var output = new List<string>();

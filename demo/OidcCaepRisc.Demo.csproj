@@ -13,4 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="..\src\IyaSec.OidcCaepRisc\IyaSec.OidcCaepRisc.csproj" />
   </ItemGroup>
+  <ItemGroup Condition="'$(IyaPep)' == 'true'">
+    <PackageReference Include="IyaSec.IyaPep" Version="$(IyaPepVersion)" />
+  </ItemGroup>
 </Project>

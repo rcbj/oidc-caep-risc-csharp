@@ -6,6 +6,9 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+#if IYA_PEP
+using IyaSec.IyaPep;
+#endif
 using IyaSec.Oidc;
 using static DemoSupport;
 
@@ -56,39 +59,19 @@ else
     Console.Error.WriteLine("cannot read configuration: " + configPath);
 }
 
+// The relying party (and its Shared Signals receiver) is built once, before
+// the first request, so concurrent requests share one object and none of them
+// waits behind the provider's discovery. A failure is shown on the pages.
+application.Warm();
 using var listener = Listen(port);
 Console.WriteLine("oidc-caep-risc-csharp demo on port " + port);
-while (listener.IsListening)
+try
 {
-    HttpListenerContext context;
-    try
-    {
-        context = listener.GetContext();
-    }
-    catch (HttpListenerException)
-    {
-        break;
-    }
-    catch (ObjectDisposedException)
-    {
-        break;
-    }
-    try
-    {
-        application.Route(context);
-    }
-    catch (Exception err)
-    {
-        Console.Error.WriteLine("demo: " + err);
-        try
-        {
-            application.Send(context.Response, 500, Page("Error", "<h1>Something went wrong</h1><p class=\"problem\">" + DemoApp.Logged + "</p><p><a href=\"/\">Home</a></p>"), "text/html; charset=utf-8", null);
-        }
-        catch (Exception)
-        {
-            try { context.Response.Abort(); } catch (Exception) { }
-        }
-    }
+    DemoServer.Serve(listener, application);
+}
+finally
+{
+    application.Shutdown();
 }
 
 static HttpListener Listen(int port)
@@ -136,6 +119,59 @@ static (string? PublicUrl, string? Config) ParseArgs(string[] argv)
         }
     }
     return (publicUrl, config);
+}
+
+/// <summary>
+/// The demo's accept loop. Each request is handled on the thread pool, so
+/// several users are served at once, as in any web application; the
+/// application's shared state is under its own lock.
+/// </summary>
+public static class DemoServer
+{
+    public static void Serve(HttpListener listener, DemoApp application)
+    {
+        while (listener.IsListening)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = listener.GetContext();
+            }
+            catch (HttpListenerException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (InvalidOperationException)
+            {
+                break;
+            }
+            ThreadPool.UnsafeQueueUserWorkItem(_ => Handle(application, context), null);
+        }
+    }
+
+    static void Handle(DemoApp application, HttpListenerContext context)
+    {
+        try
+        {
+            application.Route(context);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: " + err);
+            try
+            {
+                application.Send(context.Response, 500, DemoSupport.Page("Error", "<h1>Something went wrong</h1><p class=\"problem\">" + DemoApp.Logged + "</p><p><a href=\"/\">Home</a></p>"), "text/html; charset=utf-8", null);
+            }
+            catch (Exception)
+            {
+                try { context.Response.Abort(); } catch (Exception) { }
+            }
+        }
+    }
 }
 
 static class DemoSupport
@@ -197,10 +233,22 @@ public static string MoveOrigin(string value, string publicUrl)
     return builder.Uri.AbsoluteUri;
 }
 
-public static string Page(string title, string body) =>
-    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>"
-    + Web(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">oidc-caep-risc demo</a></header><main>\n"
-    + body + "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>\n</html>\n";
+public static string Page(string title, string body, string? account = null)
+{
+    var menu = "";
+    if (!string.IsNullOrEmpty(account))
+    {
+        menu = "<details class=\"acct-menu\"><summary>" + Web(account) + "</summary><div role=\"menu\">"
+            + "<a role=\"menuitem\" href=\"/login?prompt=login\">Sign in with another account</a>"
+            + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form></div></details>";
+    }
+    var nav = "<nav class=\"site-nav\"><a href=\"/attribute-protected\">Attribute-protected</a> "
+        + "<a href=\"/orders/42\">Order 42</a></nav>";
+    return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>"
+        + Web(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header class=\"topbar\"><a href=\"/\">oidc-caep-risc demo</a>"
+        + nav + menu + "</header><main>\n"
+        + body + "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>\n</html>\n";
+}
 
 public static string Web(string value) => System.Net.WebUtility.HtmlEncode(value);
 
@@ -225,7 +273,7 @@ public static string ConfigDir(string path)
 }
 }
 
-sealed class DemoApp
+public sealed class DemoApp
 {
     const string CookieSession = "oidc_session";
     const string CookieTxn = "oidc_txn";
@@ -240,7 +288,9 @@ sealed class DemoApp
     bool loaded;
     SignalsReceiver? receiver;
     string receiverState = "";
-    readonly List<(string Type, string? Jti)> liveEvents = new();
+    readonly Queue<(string Type, string? Jti)> liveEvents = new();
+    /// <summary>How many accepted events /live-status keeps; older ones are dropped.</summary>
+    public const int MaxLiveEvents = 200;
 
     public DemoApp(byte[] secret, string configPath, string publicUrl, bool publicGiven)
     {
@@ -262,7 +312,7 @@ sealed class DemoApp
     // by comparing the request's own path or method string in this code (CodeQL cs/user-controlled-bypass).
     Dictionary<string, Action<HttpListenerContext>>? routes;
 
-    Dictionary<string, Action<HttpListenerContext>> Routes() => routes ??= new()
+    Dictionary<string, Action<HttpListenerContext>> Routes() => LazyInitializer.EnsureInitialized(ref routes, () => new Dictionary<string, Action<HttpListenerContext>>
     {
         ["GET /healthz"] = context => Send(context.Response, 200, "ok", "text/plain", null),
         ["GET /live-status"] = LiveStatus,
@@ -272,7 +322,11 @@ sealed class DemoApp
         ["GET /login"] = Login,
         ["GET /callback"] = Callback,
         ["POST /logout"] = Logout,
-    };
+        ["POST /signals/verify"] = VerifySignals,
+        ["GET /attribute-protected"] = context => DecidePage(context, "read", "attribute-protected", "attr1", false, null),
+        ["GET /orders/42"] = context => DecidePage(context, "read", "order", "42", true, "42"),
+        ["POST /orders/42"] = context => DecidePage(context, "write", "order", "42", true, "42"),
+    })!;
 
     public void Route(HttpListenerContext context)
     {
@@ -321,7 +375,7 @@ sealed class DemoApp
                 tokens = "access token valid (" + (party.UsesDpop ? "DPoP-bound" : "Bearer") + ")";
                 try
                 {
-                    party.UserInfo(access, sess.Login.Subject);
+                    sess.Userinfo = party.UserInfo(access, sess.Login.Subject);
                     tokens += "; UserInfo answered for this subject";
                 }
                 catch (Exception err)
@@ -340,9 +394,7 @@ sealed class DemoApp
         if (sess?.Login != null)
         {
             var login = sess.Login;
-            var who = login.PreferredUsername;
-            if (string.IsNullOrEmpty(who)) who = login.Email;
-            if (string.IsNullOrEmpty(who)) who = login.Subject;
+            var who = Username(login, sess.Userinfo);
             var rows = "";
             foreach (var row in new[]
             {
@@ -350,17 +402,27 @@ sealed class DemoApp
                 ("Issuer", login.Issuer),
                 ("Email", login.Email ?? ""),
                 ("Name", login.Name ?? ""),
-                ("Username", login.PreferredUsername ?? ""),
+                ("Username", who),
+                ("acr", Acr(login, sess.Userinfo)),
             })
             {
                 if (row.Item2.Length == 0) continue;
                 rows += "<tr><th>" + Web(row.Item1) + "</th><td>" + Web(row.Item2) + "</td></tr>";
             }
-            var body = "<h1>Signed in as " + Web(who ?? "") + "</h1><table class=\"facts\">" + rows
+            var identity = "<table class=\"facts\">" + rows
                 + "</table><p><small>The access token and the refresh token stay in this process. This page does not show them."
                 + (tokens.Length == 0 ? "" : " Tokens: " + Web(tokens) + ".") + "</small></p><p><small>Shared Signals: "
                 + Web(State()) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
-            Send(context.Response, 200, Page("Signed in", body), "text/html; charset=utf-8", null);
+            var tab = TabOf(context.Request.QueryString["tab"]);
+            var panel = tab switch
+            {
+                "events" => EventsPanel(context.Request.QueryString["verify"]),
+                "pep" => PolicyPanel(party),
+                _ => identity,
+            };
+            var body = "<h1>Signed in as " + Web(who ?? "") + "</h1>" + SectionTabs(tab)
+                + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + panel + "</div>";
+            Send(context.Response, 200, Page("Signed in", body, who), "text/html; charset=utf-8", null);
             return;
         }
         var issuer = "";
@@ -376,12 +438,231 @@ sealed class DemoApp
         Send(context.Response, 200, Page("Sign in", signedOut), "text/html; charset=utf-8", null);
     }
 
+    static string TabOf(string? asked) => asked is "events" or "pep" ? asked : "identity";
+
+    string SectionTabs(string active)
+    {
+        int count;
+        lock (gate) count = liveEvents.Count;
+        var shown = count == 0 ? "" : count.ToString(CultureInfo.InvariantCulture);
+        var events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+            + TabLink("identity", "Identity", active)
+            + TabLink("events", events, active)
+            + TabLink("pep", "Policy enforcement", active)
+            + "</nav>";
+    }
+
+    static string TabLink(string id, string label, string active)
+    {
+        var selected = id == active ? "true" : "false";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+    }
+
+    // The events tab: a real form posts to the receiver's Verify, and each accepted event is a log row.
+    string EventsPanel(string? verify)
+    {
+        List<(string Type, string? Jti)> items;
+        string state;
+        lock (gate)
+        {
+            items = liveEvents.ToList();
+            state = receiverState;
+        }
+        var notice = verify switch
+        {
+            "sent" => "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>",
+            "refused" => "<p class=\"problem\">The transmitter refused the verification request.</p>",
+            _ => "",
+        };
+        var list = "";
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            var jti = string.IsNullOrEmpty(items[i].Jti) ? "" : "<p><small>jti " + Web(items[i].Jti!) + "</small></p>";
+            list += "<li class=\"log-item\"><p>" + Web(items[i].Type) + "</p>" + jti + "</li>";
+        }
+        if (list.Length == 0) list = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+        return notice + "<p><small>Shared Signals: " + Web(state) + "</small></p>"
+            + "<form id=\"verify-form\" method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>"
+            + "<ul class=\"log\" id=\"log\">" + list + "</ul>";
+    }
+
+    void VerifySignals(HttpListenerContext context)
+    {
+        var (_, sess) = SessionOf(context.Request);
+        if (sess?.Login == null)
+        {
+            Redirect(context.Response, 303, "/", Array.Empty<string>());
+            return;
+        }
+        SignalsReceiver? current;
+        lock (gate) current = receiver;
+        var outcome = "refused";
+        if (current != null)
+        {
+            try
+            {
+                current.Verify("demo-" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+                outcome = "sent";
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine("ssf: verification request refused: " + err.Message);
+            }
+        }
+        Redirect(context.Response, 303, "/?tab=events&verify=" + outcome, Array.Empty<string>());
+    }
+
+    // The same public PEP status /live-status reports, as four panes.
+    string PolicyPanel(RelyingParty? party)
+    {
+#if IYA_PEP
+        var reported = PepWiring.StatusDict(party?.Pep());
+#else
+        Dictionary<string, object?>? reported = null;
+#endif
+        if (reported == null)
+            return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        return "<h2>Policy enforcement</h2>" + PepPanes(reported);
+    }
+
+    static string PepPanes(IReadOnlyDictionary<string, object?> status)
+    {
+        var local = PepField(status, "mode") as string == "local";
+        var decisions = new StringBuilder();
+        decisions.Append(PepFact("Decisions", PepText(PepField(status, "decisions"))));
+        decisions.Append(PepFact("Allowed", PepText(PepField(status, "allowed"))));
+        decisions.Append(PepFact("Denied", PepText(PepField(status, "refused"))));
+        decisions.Append(PepFact("Unavailable (no decision; refused)", PepText(PepField(status, "unavailable"))));
+        decisions.Append(PepFact("Stopped by an obligation", PepText(PepField(status, "undischargeable"))));
+        decisions.Append(PepFact("Mean time per decision", PepMicros(PepField(status, "meanDecisionMicros"))));
+        decisions.Append(PepFact("Slowest decision", PepMicros(PepField(status, "maxDecisionMicros"))));
+        if (!local)
+            decisions.Append(PepFact("Permit cache", PepText(PepField(status, "permitCacheEntries")) + " held, " + PepText(PepField(status, "permitCacheHits")) + " answered from it"));
+        var policy = new StringBuilder();
+        policy.Append(PepFact("Policies held", local ? PepText(PepField(status, "policyCount")) : "\u2014 (central mode: iya-sts decides)"));
+        policy.Append(PepFact("Last policy update", PepAgo(PepField(status, "sincePolicyUpdateMs"))));
+        policy.Append(PepFact("Last pull (changed or not)", PepAgo(PepField(status, "sinceLastPullMs"))));
+        policy.Append(PepFact("Next scheduled pull", PepAhead(PepField(status, "untilNextPullMs"))));
+        policy.Append(PepFact("Pulls", PepText(PepField(status, "pulls")) + " (" + PepText(PepField(status, "pullsChanged")) + " brought changes, " + PepText(PepField(status, "pullFailures")) + " failed)"));
+        policy.Append(PepFact("Policy-change events", PepText(PepField(status, "eventsReceived")) + " acted on, " + PepText(PepField(status, "eventsIgnored")) + " for another PEP; last " + PepAgo(PepField(status, "sinceLastEventMs"))));
+        policy.Append(PepFact("Catalogue claims sent", PepText(PepField(status, "catalogueSubjectProperties"))));
+        if (local) policy.Append(PepFact("Policy set version", PepText(PepField(status, "syncToken"))));
+        policy.Append(PepFact("Catalogue version", PepText(PepField(status, "catalogueToken"))));
+        var up = PepAhead(PepField(status, "uptimeMs"));
+        if (up.StartsWith("in ", StringComparison.Ordinal)) up = up[3..];
+        var who = new StringBuilder();
+        who.Append(PepFact("Name", PepText(PepField(status, "name"))));
+        who.Append(PepFact("Mode", PepText(PepField(status, "mode"))));
+        who.Append(PepFact("Application", PepText(PepField(status, "application"))));
+        who.Append(PepFact("iya-sts", PepText(PepField(status, "pdpUrl"))));
+        who.Append(PepFact("Registered", PepText(PepField(status, "registered"))));
+        who.Append(PepFact("Running", PepText(PepField(status, "running")) + " (up " + up + ")"));
+        who.Append(PepFact("Policy-change events on the stream", PepText(PepField(status, "eventStream"))));
+        who.Append(PepFact("Protocol version", PepText(PepField(status, "protocolVersion"))));
+        who.Append(PepFact("Key thumbprint", PepText(PepField(status, "keyThumbprint"))));
+        var control = new StringBuilder();
+        control.Append(PepFact("Heartbeats", PepText(PepField(status, "heartbeats")) + " (" + PepText(PepField(status, "heartbeatFailures")) + " failed)"));
+        control.Append(PepFact("Last heartbeat", PepAgo(PepField(status, "sinceLastHeartbeatMs"))));
+        control.Append(PepFact("Next heartbeat", PepAhead(PepField(status, "untilNextHeartbeatMs"))));
+        control.Append(PepFact("Registrations", PepText(PepField(status, "registrations"))));
+        control.Append(PepFact("Decision records", PepText(PepField(status, "recordsQueued")) + " queued, " + PepText(PepField(status, "recordsShipped")) + " sent, " + PepText(PepField(status, "recordsDropped")) + " dropped"));
+        var html = new StringBuilder();
+        if (PepField(status, "lastError") is string problem && problem.Length > 0)
+            html.Append("<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">").Append(Web(problem)).Append("</p></details>");
+        html.Append(PepPane("pep-decisions", "Decisions", decisions.ToString()));
+        html.Append(PepPane("pep-cached-policy", "Cached policy", policy.ToString()));
+        html.Append(PepPane("pep-the-pep", "The PEP", who.ToString()));
+        html.Append(PepPane("pep-control-plane", "Control plane", control.ToString()));
+        return html.ToString();
+    }
+
+    static string PepPane(string id, string title, string rows) =>
+        "<details class=\"card pane\" id=\"" + id + "\" open><summary><h2>" + Web(title) + "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+
+    static string PepFact(string label, string value) =>
+        "<tr><th>" + Web(label) + "</th><td>" + Web(value) + "</td></tr>";
+
+    static object? PepField(IReadOnlyDictionary<string, object?> status, string key) =>
+        status.TryGetValue(key, out var value) ? value : null;
+
+    static string PepText(object? value) => value switch
+    {
+        null => "\u2014",
+        string text when text.Length == 0 => "\u2014",
+        string text => text,
+        bool bit => bit ? "yes" : "no",
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "\u2014",
+    };
+
+    static string PepAgo(object? value) => PepWhen(value, true);
+
+    static string PepAhead(object? value) => PepWhen(value, false);
+
+    static string PepWhen(object? value, bool ago)
+    {
+        var ms = PepWhole(value);
+        if (ms == null) return "\u2014";
+        var seconds = ms.Value < 0 ? 0 : ms.Value / 1000;
+        if (seconds == 0) return ago ? "just now" : "now";
+        string text;
+        if (seconds < 120) text = seconds.ToString(CultureInfo.InvariantCulture) + " s";
+        else if (seconds < 7200) text = (seconds / 60).ToString(CultureInfo.InvariantCulture) + " min " + (seconds % 60).ToString(CultureInfo.InvariantCulture) + " s";
+        else text = (seconds / 3600).ToString(CultureInfo.InvariantCulture) + " h " + ((seconds % 3600) / 60).ToString(CultureInfo.InvariantCulture) + " min";
+        return ago ? text + " ago" : "in " + text;
+    }
+
+    static string PepMicros(object? value)
+    {
+        var n = PepWhole(value);
+        if (n == null || n < 0) return "\u2014";
+        if (n >= 1000) return (n.Value / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " ms";
+        return n.Value.ToString(CultureInfo.InvariantCulture) + " \u00B5s";
+    }
+
+    static long? PepWhole(object? value)
+    {
+        switch (value)
+        {
+            case null:
+            case string:
+            case bool:
+                return null;
+            case int n:
+                return n;
+            case long n:
+                return n;
+            case uint n:
+                return n;
+            default:
+                try { return Convert.ToInt64(value, CultureInfo.InvariantCulture); }
+                catch (Exception) { return null; }
+        }
+    }
+
     // GET /live-status: the sign-in and the Shared Signals events this process has
     // accepted, for scripts/live_iya_sts.py. It never carries a token or an ID Token.
     void LiveStatus(HttpListenerContext context)
     {
-        var (_, sess) = SessionOf(context.Request);
+        var (sid, sess) = SessionOf(context.Request);
+        RelyingParty? party = null;
+        lock (gate) { if (loaded) party = rp; }
+        if (sess?.Login != null && party != null)
+        {
+            try
+            {
+                KeepUserinfo(party, sid, sess);
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine("demo: userinfo: " + err);
+            }
+        }
         string? subject = null;
+        string? username = null;
+        string? sub = null;
+        string? acr = null;
+        string? tokenType = null;
         if (sess?.Login != null)
         {
             var login = sess.Login;
@@ -389,6 +670,16 @@ sealed class DemoApp
             if (string.IsNullOrEmpty(subject)) subject = login.Email;
             if (string.IsNullOrEmpty(subject)) subject = login.Subject;
             if (string.IsNullOrEmpty(subject)) subject = null;
+            username = Username(login, sess.Userinfo);
+            sub = login.Subject;
+            var shown = Acr(login, sess.Userinfo);
+            acr = shown.Length == 0 ? null : shown;
+            tokenType = login.TokenType.Length == 0 ? null : login.TokenType;
+            if (party != null)
+            {
+                var held = party.SessionStore.Get(sid);
+                if (held != null && held.TokenType.Length > 0) tokenType = held.TokenType;
+            }
         }
         List<Dictionary<string, object?>> events;
         string state;
@@ -399,36 +690,67 @@ sealed class DemoApp
         }
         bool? dpop;
         lock (gate) dpop = loaded && rp != null ? rp.UsesDpop : null;
-        var body = JsonSerializer.Serialize(new Dictionary<string, object?>
+        var payload = new Dictionary<string, object?>
         {
             ["signedIn"] = sess?.Login != null,
             ["dpop"] = dpop,
             ["subject"] = subject,
+            ["username"] = username,
+            ["sub"] = sub,
+            ["acr"] = acr,
+            ["tokenType"] = tokenType,
             ["receiver"] = state,
             ["events"] = events,
-        });
+        };
+#if IYA_PEP
+        var reported = PepWiring.StatusDict(party?.Pep());
+        if (reported != null) payload["pep"] = reported;
+#else
+        payload["pep"] = new Dictionary<string, object?> { ["enabled"] = false, ["why"] = "this demo was built without the embedded PEP (-p:IyaPep=true)" };
+#endif
+        var body = JsonSerializer.Serialize(payload);
         Send(context.Response, 200, body, "application/json", null);
     }
 
-    // Every accepted event is remembered for /live-status. The receiver ends a
-    // session only when the event's IdP session id matches one it tracks; a
-    // session-revoked that matched none ends this demo's one local session.
+    // Every accepted event is remembered for /live-status, and every signed-in
+    // user sees the list. Ending sessions is the receiver's job: it ends only
+    // the sessions whose provider session, person or email the event names
+    // (onEndSessions below). An event that names none of them ends nothing,
+    // whoever happens to be signed in.
     void RememberLiveEvent(Dictionary<string, object?> signal)
     {
         var type = Sprint(signal.GetValueOrDefault("type"));
         var jti = Sprint(signal.GetValueOrDefault("jti"));
-        string? only = null;
-        SignalsReceiver? current;
         lock (gate)
         {
-            liveEvents.Add((type, jti.Length == 0 ? null : jti));
-            current = receiver;
-            var matched = signal.GetValueOrDefault("sessions") is System.Collections.ICollection list && list.Count > 0;
-            if (type != Events.Event["sessionRevoked"] || matched || sessions.Count != 1) return;
-            only = sessions.Keys.First();
-            sessions.Remove(only);
+            liveEvents.Enqueue((type, jti.Length == 0 ? null : jti));
+            while (liveEvents.Count > MaxLiveEvents) liveEvents.Dequeue();
         }
-        if (only != null) current?.Untrack(only);
+    }
+
+    /// <summary>The receiver's onEndSessions: the demo's records and the library's tokens of exactly these sessions.</summary>
+    void EndSessions(IReadOnlyList<string> ids)
+    {
+        RelyingParty? party;
+        lock (gate)
+        {
+            foreach (var id in ids) sessions.Remove(id);
+            party = rp;
+        }
+        foreach (var id in ids) party?.RemoveSession(id);
+    }
+
+    /// <summary>Builds the relying party before the server listens. A failure is kept and shown on the pages.</summary>
+    public void Warm()
+    {
+        try
+        {
+            Open();
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: the relying party could not be built: " + err.Message);
+        }
     }
 
     void Login(HttpListenerContext context)
@@ -446,7 +768,10 @@ sealed class DemoApp
         RelyingParty.Transaction request;
         try
         {
-            request = party.Authorize();
+            var prompt = context.Request.QueryString["prompt"];
+            RelyingParty.AuthorizeOptions? options = null;
+            if (!string.IsNullOrEmpty(prompt)) options = new RelyingParty.AuthorizeOptions { Prompt = prompt };
+            request = party.Authorize(options);
         }
         catch (Exception err)
         {
@@ -625,13 +950,7 @@ sealed class DemoApp
         SignalsReceiver built;
         try
         {
-            built = SignalsReceiver.New(transmitter, (ids, _) =>
-            {
-                lock (gate)
-                {
-                    foreach (var id in ids) sessions.Remove(id);
-                }
-            })
+            built = SignalsReceiver.New(transmitter, (ids, _) => EndSessions(ids))
                 .WithTls(party.Tls())
                 .WithRelyingParty(party, "ssf.manage")
                 .WithDescription("oidc-caep-risc-csharp demo (" + Sprint(cfg.GetValueOrDefault("clientId")) + ")")
@@ -762,6 +1081,134 @@ sealed class DemoApp
         return cookie?.Value ?? "";
     }
 
+    public void Shutdown()
+    {
+        SignalsReceiver? current;
+        RelyingParty? party;
+        lock (gate)
+        {
+            current = receiver;
+            party = rp;
+            receiver = null;
+        }
+        try { current?.Stop(); }
+        catch (Exception err) { Console.Error.WriteLine("ssf: stop: " + err.Message); }
+        try { party?.Stop(); }
+        catch (Exception err) { Console.Error.WriteLine("pep: stop: " + err.Message); }
+    }
+
+    void DecidePage(HttpListenerContext context, string action, string resourceType, string resourceId, bool order, string? orderId)
+    {
+        var (sid, sess) = SessionOf(context.Request);
+        if (sess?.Login == null)
+        {
+            Send(context.Response, 401, Page("Sign in first", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>"), "text/html; charset=utf-8", null);
+            return;
+        }
+        RelyingParty? party;
+        try
+        {
+            party = Open();
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: the relying party is not configured: " + err);
+            party = null;
+        }
+        var who = Username(sess.Login, sess.Userinfo);
+#if !IYA_PEP
+        // Built without the embedded PEP: nothing can be decided, and only a
+        // Permit is ever a 200.
+        Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>This demo was built without the embedded PEP.</p>", who), "text/html; charset=utf-8", null);
+#else
+        if (party == null || party.Pep() == null)
+        {
+            Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>", who), "text/html; charset=utf-8", null);
+            return;
+        }
+        Access access;
+        try
+        {
+            access = Access.Of(action, resourceType, resourceId);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: access: " + err);
+            Send(context.Response, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>", who), "text/html; charset=utf-8", null);
+            return;
+        }
+        IReadOnlyDictionary<string, object?>? info = sess.Userinfo;
+        try
+        {
+            info = KeepUserinfo(party, sid, sess);
+        }
+        catch (Exception err)
+        {
+            Console.Error.WriteLine("demo: userinfo: " + err);
+        }
+        who = Username(sess.Login, info);
+        var decision = party.Decide(sess.Login, access, info);
+        if (decision.IsPermit)
+        {
+            if (order)
+            {
+                var body = "<h1>Order " + Web(orderId ?? "") + "</h1><p>The PEP permitted <code>" + Web(action) + "</code>.</p>";
+                Send(context.Response, decision.HttpStatus, Page("Order " + (orderId ?? ""), body, who), "text/html; charset=utf-8", null);
+                return;
+            }
+            Send(context.Response, decision.HttpStatus, Page("Allowed", "<h1>Allowed</h1><p>The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>", who), "text/html; charset=utf-8", null);
+            return;
+        }
+        Send(context.Response, decision.HttpStatus, Page("Not allowed", "<h1>Not allowed</h1>", who), "text/html; charset=utf-8", null);
+#endif
+    }
+
+    Dictionary<string, object?> KeepUserinfo(RelyingParty party, string sid, Session sess)
+    {
+        var cached = sess.Userinfo ?? new Dictionary<string, object?>();
+        var access = party.SessionAccessToken(sid);
+        var info = party.UserInfo(access, sess.Login.Subject);
+        sess.Userinfo = info;
+        return info;
+    }
+
+    static string Username(RelyingParty.Login login, IReadOnlyDictionary<string, object?>? info)
+    {
+        var claims = new Dictionary<string, object?>();
+        if (login.Claims != null)
+        {
+            foreach (var entry in login.Claims) claims[entry.Key] = entry.Value;
+        }
+        if (info != null)
+        {
+            foreach (var entry in info) claims[entry.Key] = entry.Value;
+        }
+        foreach (var key in new[] { "username", "preferred_username" })
+        {
+            if (claims.TryGetValue(key, out var value) && value is string text && text.Length > 0) return text;
+        }
+        if (!string.IsNullOrEmpty(login.PreferredUsername)) return login.PreferredUsername;
+        return login.Subject ?? "";
+    }
+
+    static string Acr(RelyingParty.Login login, IReadOnlyDictionary<string, object?>? info)
+    {
+        object? value = null;
+        if (info != null && info.ContainsKey("acr")) value = info["acr"];
+        else if (login.Claims != null && login.Claims.ContainsKey("acr")) value = login.Claims["acr"];
+        if (value is System.Collections.IEnumerable list && value is not string)
+        {
+            var parts = new List<string>();
+            foreach (var item in list)
+            {
+                var text = Convert.ToString(item, CultureInfo.InvariantCulture) ?? "";
+                if (text.Trim().Length > 0) parts.Add(text);
+            }
+            return string.Join(" ", parts);
+        }
+        return value == null ? "" : Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+    }
+
     static string ReadAsset(string name)
     {
         foreach (var path in new[]
@@ -787,5 +1234,6 @@ sealed class DemoApp
 
         public RelyingParty.Login Login { get; }
         public long Expires { get; }
+        public Dictionary<string, object?>? Userinfo { get; set; }
     }
 }

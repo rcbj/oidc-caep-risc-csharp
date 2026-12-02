@@ -14,5 +14,9 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\IyaSec.OidcCaepRisc\IyaSec.OidcCaepRisc.csproj" />
+    <ProjectReference Include="..\..\demo\OidcCaepRisc.Demo.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="authzen_cases.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

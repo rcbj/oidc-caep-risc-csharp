@@ -8,6 +8,8 @@ The license is the MIT License in `LICENSE`. A pull request merged into `main` p
 
 .NET 10. Cryptography is the base class library: RSA PKCS#1, RSA-PSS, and ECDSA P-1363. EdDSA and Ed25519 are not verified. Mutual-TLS client certificates are not sent.
 
+A `pep` section, off unless present, wires `IyaSec.IyaPep` 0.1.0 (`PepWiring`). The PEP is optional (`-p:IyaPep=true`, `IYA_PEP`, `Directory.Build.props`); without it a `pep` section is refused. `scripts/pack_iya_pep.sh` packs `IyaSec.IyaPep` from the commit `iya-pep.commit` names into `/nupkg` (`nuget.config` source) in the test stage, the demo build stage and `publish.yml`; the test stage runs the suite with and then without the PEP. The released package carries `IyaSec.IyaPep.dll` (`PrivateAssets="all"`). The assertion key is compared with `SigningKey.PemThumbprint` and must not be the `private_key_jwt` key, the DPoP key, or the Shared Signals TLS client key. `docs/remote-pep.md`.
+
 ## Layout
 
 | Path | What it is |

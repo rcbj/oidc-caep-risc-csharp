@@ -41,6 +41,14 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 
 `redirectUri`, `postLogoutRedirectUri`, and a per-request `AuthorizeOptions.RedirectUri` must be https, or http on a loopback host (`localhost`, `127.0.0.1`, `[::1]`). `allowInsecure` does not relax this; it only lets the provider's own endpoints use http.
 
+## Embedded PEP
+
+A `pep` object turns on the embedded iya-sts PEP (`IyaSec.IyaPep` 0.1.0). It is off when the section is absent. `name` and `assertionKey` are required. `mode` is `local` (the default) or `central`. `pdpUrl` defaults to the issuer and `application` to `clientId`. Only a Permit is HTTP 200; every PEP failure is 403. The assertion key is a key of its own: `SigningKey.PemThumbprint` must differ from the `private_key_jwt` key, the DPoP key, and the Shared Signals TLS client key. Mutual-TLS client certificates are not sent. `rp.Decide`, `rp.DecideSession`, and `rp.Stop` are the host's calls. `docs/remote-pep.md` is the full account.
+
+**The PEP is optional, as the Rust crate's `pep` feature.** A plain `dotnet build` has none, needs no package that nuget.org lacks, and refuses a `pep` section when the relying party is created (`RelyingParty.PepNotBuilt`). `-p:IyaPep=true` builds it in. `IyaSec.IyaPep` is pinned to the `iya-pep-csharp` commit in `iya-pep.commit`, never a branch. `scripts/pack_iya_pep.sh iya-pep.commit /nupkg` packs it into `/nupkg`, and `nuget.config` lets that package come only from there. The test image, the demo image and `publish.yml` all build this way. The released `IyaSec.OidcCaepRisc` package is built with the PEP and carries `IyaSec.IyaPep.dll` itself rather than depending on a package no feed serves. Without the PEP, `rp.Decide`, `rp.DecideSession` and `rp.Pep()` do not exist.
+
+`python3 scripts/configure_iya_sts.py --pep` registers the demo's PEP (a bare `--pep` is local). `GET /attribute-protected` and `GET /orders/42` are 401 when signed out, then 200 or 403. The header links those pages. The signed-in name is the UserInfo username.
+
 ### DPoP
 
 When DPoP is in use, a proof (`typ` `dpop+jwt`, the public `jwk`, `jti`, `htm`, `htu` without query or fragment, `iat`) goes on every PAR request and every token request (code, refresh, client credentials), and `dpop_jkt` (the key's RFC 7638 thumbprint) goes on the authorization request (in the PAR body when PAR is used). The token response's `token_type` must then be `DPoP`; without a proof it must be `Bearer`. A 400 `use_dpop_nonce` from the authorization server, or a 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` from a resource server, is retried once with the nonce the response gave, and the latest nonce per origin is sent on the next proof.
@@ -50,6 +58,20 @@ When DPoP is in use, a proof (`typ` `dpop+jwt`, the public `jwk`, `jti`, `htm`, 
 ### Session token cache
 
 `rp.Complete(query, request, sessionId)` keeps the sign-in's tokens in `rp.SessionStore` under `sessionId`, or under a new handle when none is given (`login.SessionId` either way). `rp.SessionAccessToken(sessionId)` returns a valid access token: the cached one while it has more than 30 seconds left, otherwise one obtained with the refresh token (with a DPoP proof when DPoP is in use), and the cache is updated. An unknown session, an expired one with no refresh token, or a failed refresh removes the entry and throws `OidcError` with code `session`. `rp.RemoveSession(sessionId)` clears an entry; a receiver built `WithRelyingParty(rp)` also clears the entries of sessions it ends (a CAEP `session-revoked`) and of `Untrack`. The default store is `MemorySessionTokenStore`; set `rp.SessionStore` to an `ISessionTokenStore` of your own for a store shared across processes.
+
+## Thread safety
+
+Build **one `RelyingParty` and one `SignalsReceiver` per process** and share them across every request thread. Each user's state is keyed by your session id, never held in the shared objects.
+
+| Object | Shared across threads? | |
+|---|---|---|
+| `RelyingParty` | Yes | `Authorize`, `Complete`, `SessionAccessToken`, `RemoveSession`, `Refresh`, `ClientCredentials`, `UserInfo`, `Decide` and `DecideSession` may run at once. An authorization code is accepted once, whichever thread presents it. |
+| `SessionAccessToken` | Yes | One refresh per session is in flight; the other callers wait and get the refreshed token, so a provider that rotates refresh tokens never signs a user out. A refresh never writes back a session removed while it ran. |
+| `SessionIndex` | Yes | Every member takes one lock. |
+| `MemorySessionTokenStore` | Yes | Per process. Several processes need a shared `ISessionTokenStore`; refreshes are then single-flight per process, and a refresh that loses to another process keeps that process's tokens. |
+| `SignalsReceiver` | Yes | `Track`, `Untrack`, `On`, `PollOnce`, `Start` and `Stop` may run at once. Concurrent `Start` calls start one poll thread; a `Stop` during `Start` wins. |
+| `Http` | Yes | One shared client, plus one per `tlsCa` and host, reused for every call. `Send` blocks the calling thread for the exchange (the `RelyingParty` API is synchronous); `SendAsync` holds no thread. In ASP.NET Core, call the synchronous API from a handler that may block, or wrap it in `Task.Run`. |
+| `Transaction`, `Login` | No | Values for one sign-in. Keep a transaction per browser (in its session), not in a shared field. |
 
 ## The iya-sts trust chain (`tlsCa`)
 
@@ -84,13 +106,15 @@ The tests build an in-process stub provider and a stub transmitter. They do not 
 
 ## Demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
+
 `PORT` defaults to 3000. A loopback redirect and post-logout URL follow `PORT`. Any other host is left as written. An explicit `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The default `http://localhost:3000` is not an explicit public URL.
 
 ```sh
 docker compose up --build
 ```
 
-`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts `Authorize` and redirects. `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /live-status` is JSON for the sign-in and the Shared Signals events this process has accepted. It does not include tokens. The demo passes its local session id to `Complete`, reads the access token with `SessionAccessToken` (and calls UserInfo with it) on `GET /`, removes it on sign-out, and builds the receiver `WithRelyingParty`. The install script registers the client with `id_token_signed_response_alg` RS256 (`oauthIdTokenSignedResponseAlg`).
+`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts `Authorize` and redirects (`prompt` on the query is passed to `Authorize`). `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /attribute-protected` and `GET /orders/42` (and `POST /orders/42`) ask the PEP: 401 when signed out, 403 when no decision can be asked, otherwise the decision's status. The header links `/`, `/attribute-protected`, and `/orders/42`, and a signed-in page names the UserInfo username. `GET /live-status` is JSON for the sign-in and the Shared Signals events this process has accepted. It does not include tokens. It reports `dpop`, and, when a PEP is configured, `pep` without the assertion key. The demo passes its local session id to `Complete`, reads the access token with `SessionAccessToken` (and calls UserInfo with it) on `GET /`, removes it on sign-out, and builds the receiver `WithRelyingParty`. Shutdown stops the PEP. The install script registers the client with `id_token_signed_response_alg` RS256 (`oauthIdTokenSignedResponseAlg`). `--pep` adds the PEP's account, key, catalogue row, and policy.
 
 `docker-compose.yml` sets `network_mode: host`. The image sets `ENV PORT=3000`. The health check calls `http://127.0.0.1:${PORT}/healthz`. The running container's `PORT` wins over the shell's when `scripts/configure_iya_sts.py` registers the application.
 
