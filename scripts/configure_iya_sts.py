@@ -25,7 +25,7 @@ APP_NAME = "oidc-caep-risc-csharp demo"
 MAX_BYTES = 2 * 1024 * 1024
 TIMEOUT_S = 15
 PEP_MODES = ("central", "local")
-PEP_NAME = "pep-oidc-demo"
+PEP_NAME = "pep-oidc-caep-risc-csharp-demo"
 PEP_KEY = "generated/pep-key.pem"
 PEP_KEY_IN_SECTION = "demo/generated/pep-key.pem"
 PEP_GROUP = "remote-peps"
@@ -156,7 +156,7 @@ def usage():
                   and a pep section written into the configuration. Run it again to switch
                   modes: an existing key and account are kept, and the script's own policy
                   is written again; any other policy is left alone.
-  --pep-name      The PEP's service account (default: pep-oidc-demo).
+  --pep-name      The PEP's service account (default: pep-oidc-caep-risc-csharp-demo).
   --dry-run       Print what would be done, and send nothing. Does not write a secret or a key.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET."""

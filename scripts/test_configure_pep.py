@@ -20,6 +20,10 @@ class ConfigurePepTests(unittest.TestCase):
         self.assertEqual(args["pep"], "local")
         self.assertEqual(args["pepName"], configure_iya_sts.PEP_NAME)
 
+    def test_the_pep_account_is_this_languages_own(self):
+        # A PEP account every language's demo shared was re-bound by whichever installed last.
+        self.assertEqual(configure_iya_sts.PEP_NAME, "pep-oidc-caep-risc-csharp-demo")
+
     def test_central_and_a_name(self):
         args = configure_iya_sts.parse_args(["--pep", "central", "--pep-name", "pep-other"], env={})
         self.assertEqual(args["pep"], "central")
@@ -34,13 +38,13 @@ class ConfigurePepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             key = Path(tmp) / "pep-key.pem"
             configure_iya_sts.make_pep_key(key)
-            csr = configure_iya_sts.pep_csr(key, "pep-oidc-demo")
+            csr = configure_iya_sts.pep_csr(key, "pep-oidc-caep-risc-csharp-demo")
             shown = subprocess.run(
                 ["openssl", "req", "-in", "/dev/stdin", "-noout", "-subject"],
                 input=csr, check=True, capture_output=True, text=True,
             )
             subject = shown.stdout
-            self.assertIn("pep-oidc-demo", subject)
+            self.assertIn("pep-oidc-caep-risc-csharp-demo", subject)
             self.assertNotIn("localhost", subject.lower())
 
 
