@@ -47,6 +47,8 @@ ID tokens (`IdToken`) and Security Event Tokens (`SecEvent`) verify with every a
 
 HS256, HS384 and HS512 are accepted for ID tokens only, and only when `idTokenSigningAlgs` names them; a Security Event Token signed with a shared secret is refused. Client assertions (`private_key_jwt`) are signed with RS*, PS* or ES256/384/512.
 
+`at_hash` and `c_hash` use iya-sts's hash per algorithm (`IdToken.ClaimHash`), an explicit table: SHA-256 for *256, ES256K, ML-DSA-44, both SLH-DSA and ML-DSA-44/65-ES256; SHA-384 for *384, ML-DSA-65 and ML-DSA-65/87-ES384; SHA-512 for *512, EdDSA (both curves), Ed25519, ML-DSA-87 and the Ed25519 composites; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else.
+
 RSA and ECDSA on the NIST curves use .NET's own cryptography. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006). The test suite runs every vector in `tests/*/vectors` (made by iya-sts's signer; see its README) and fails when a listed algorithm has no vector that verifies.
 
 ## Embedded PEP
