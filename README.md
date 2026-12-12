@@ -41,6 +41,14 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 
 `redirectUri`, `postLogoutRedirectUri`, and a per-request `AuthorizeOptions.RedirectUri` must be https, or http on a loopback host (`localhost`, `127.0.0.1`, `[::1]`). `allowInsecure` does not relax this; it only lets the provider's own endpoints use http.
 
+## Signature algorithms
+
+ID tokens (`IdToken`) and Security Event Tokens (`SecEvent`) verify with every algorithm in `SignatureAlgorithms.Jws`: RS256, RS384, RS512, PS256, PS384, PS512 (RSA, 2048 bits or more), ES256, ES384, ES512, ES256K (RFC 8812), EdDSA (RFC 8037) on Ed25519 and Ed448 (the published key's `crv` decides, and must be the curve of the key used), `Ed25519`, ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204, `AKP` keys of RFC 9964), SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s (FIPS 205), and the composites ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384, ML-DSA-44-Ed25519, ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (draft-ietf-jose-pq-composite-sigs; both the -07 and the -03 ECDSA encodings are read, and both halves must verify). The algorithm comes from this list and the key, never from the token alone: the key's `kty` must suit it, and an `AKP` key's `alg` must name it.
+
+HS256, HS384 and HS512 are accepted for ID tokens only, and only when `idTokenSigningAlgs` names them; a Security Event Token signed with a shared secret is refused. Client assertions (`private_key_jwt`) are signed with RS*, PS* or ES256/384/512.
+
+RSA and ECDSA on the NIST curves use .NET's own cryptography. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006). The test suite runs every vector in `tests/*/vectors` (made by iya-sts's signer; see its README) and fails when a listed algorithm has no vector that verifies.
+
 ## Embedded PEP
 
 A `pep` object turns on the embedded iya-sts PEP (`IyaSec.IyaPep` 0.1.0). It is off when the section is absent. `name` and `assertionKey` are required. `mode` is `local` (the default) or `central`. `pdpUrl` defaults to the issuer and `application` to `clientId`. Only a Permit is HTTP 200; every PEP failure is 403. The assertion key is a key of its own: `SigningKey.PemThumbprint` must differ from the `private_key_jwt` key, the DPoP key, and the Shared Signals TLS client key. Mutual-TLS client certificates are not sent. `rp.Decide`, `rp.DecideSession`, and `rp.Stop` are the host's calls. `docs/remote-pep.md` is the full account.

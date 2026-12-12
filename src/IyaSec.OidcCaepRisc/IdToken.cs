@@ -168,7 +168,15 @@ public static class IdToken
         }
     }
 
-    static bool SignatureOk(string token, string alg, List<Dictionary<string, object?>> jwks, string secret)
+    static bool SignatureOk(string token, string alg, List<Dictionary<string, object?>> jwks, string secret) =>
+        SignatureVerifies(token, alg, jwks, Encoding.UTF8.GetBytes(secret));
+
+    /// <summary>
+    /// The ID token's signature check alone: HS* against the client secret's octets, every other
+    /// algorithm against the provider's JWKS (a key of the right type, by kid when the header names
+    /// one). <see cref="Validate"/> runs it before the claim checks.
+    /// </summary>
+    public static bool SignatureVerifies(string token, string alg, IReadOnlyList<Dictionary<string, object?>> jwks, byte[] secret)
     {
         var parts = token.Split('.');
         var input = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
@@ -181,7 +189,7 @@ public static class IdToken
         {
             throw new OidcError("signature", "the ID token is not a compact JWS: " + err.Message, err);
         }
-        if (alg.StartsWith("HS", StringComparison.Ordinal)) return JwsCrypto.VerifyHmac(Encoding.UTF8.GetBytes(secret), alg, input, signature);
+        if (alg.StartsWith("HS", StringComparison.Ordinal)) return JwsCrypto.VerifyHmac(secret, alg, input, signature);
         var header = Part(token, 0);
         var kid = header.GetValueOrDefault("kid") as string;
         var keys = Candidates(jwks, alg, kid);
@@ -205,7 +213,7 @@ public static class IdToken
         return false;
     }
 
-    static List<Dictionary<string, object?>> Candidates(List<Dictionary<string, object?>> jwks, string alg, string? kid)
+    static List<Dictionary<string, object?>> Candidates(IReadOnlyList<Dictionary<string, object?>> jwks, string alg, string? kid)
     {
         var spec = JwsCrypto.Alg(alg);
         var found = new List<Dictionary<string, object?>>();
