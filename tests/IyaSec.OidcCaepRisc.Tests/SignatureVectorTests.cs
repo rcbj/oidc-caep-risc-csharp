@@ -108,6 +108,52 @@ public class SignatureVectorTests
         Assert.Equal(wanted, Discovery.IdTokenAlgorithms(advertised, null, wanted));
     }
 
+    /// <summary>
+    /// at_hash / c_hash per algorithm, iya-sts's table (SPEC addendum). The expected values were
+    /// computed apart from this library (Python hashlib) for the access token of OIDC Core A.3.
+    /// </summary>
+    [Theory]
+    [InlineData("RS256", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("PS256", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("ES256", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("HS256", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("ES256K", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("RS384", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("PS384", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("ES384", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("HS384", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("RS512", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("PS512", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("ES512", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("HS512", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("EdDSA", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("Ed25519", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("ML-DSA-44", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("ML-DSA-65", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("ML-DSA-87", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("SLH-DSA-SHA2-128s", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("SLH-DSA-SHAKE-128s", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("ML-DSA-44-ES256", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("ML-DSA-65-ES256", "wfgvmE9VxjAudsl9lc6TqA")]
+    [InlineData("ML-DSA-65-ES384", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("ML-DSA-87-ES384", "phZaPQJosyg-qi-OIYyQ3xJB9wsHYEEz")]
+    [InlineData("ML-DSA-44-Ed25519", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("ML-DSA-65-Ed25519", "8xltSlOGYrWy8W9yNvRlEth1i_bXW-JROWPLvCv5zog")]
+    [InlineData("ML-DSA-87-Ed448", "ACuRpk9jl5IEa3yqpBCNNOCpBEI7qjud6mc80cs6vWX2fcqpsk8RozYBKTUuSS6SqJhw302xFZeM")]
+    [InlineData("unlisted-alg", "wfgvmE9VxjAudsl9lc6TqA")]
+    public void AtHashUsesTheHashOfTheAlgorithmTable(string alg, string expected)
+    {
+        Assert.Equal(expected, IdToken.HashClaim("dNZX1hEZ9wBCzNL40Upu646bdzQA", alg));
+    }
+
+    [Fact]
+    public void EveryListedAlgorithmHasAnAtHashRow()
+    {
+        Assert.All(JwsCrypto.Supported.Concat(new[] { "HS256", "HS384", "HS512" }), alg =>
+            Assert.True(IdToken.ClaimHash(alg) is "SHA-256" or "SHA-384" or "SHA-512" or "SHAKE256-114", alg));
+        Assert.Equal("SHAKE256-114", IdToken.ClaimHash("ML-DSA-87-Ed448"));
+    }
+
     [Fact]
     public void EdDsaVerifiesBothCurvesAndTheCurveMustMatchTheKey()
     {
