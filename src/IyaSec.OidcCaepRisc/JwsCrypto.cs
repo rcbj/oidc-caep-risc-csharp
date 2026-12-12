@@ -230,9 +230,22 @@ public static class JwsCrypto
         }
     }
 
+    /// <summary>
+    /// The fewest secret octets an HMAC algorithm accepts: the hash's output size (RFC 7518
+    /// section 3.2), 32, 48 or 64; 0 for an algorithm that is not HMAC.
+    /// </summary>
+    public static int HmacMinimumSecret(string alg) =>
+        Algs.TryGetValue(alg, out var spec) && spec[2] == "hmac"
+            ? spec[1] switch { "SHA-384" => 48, "SHA-512" => 64, _ => 32 }
+            : 0;
+
+    /// <summary>
+    /// An HMAC JWS signature check. A secret shorter than the hash (RFC 7518 section 3.2) never verifies.
+    /// </summary>
     public static bool VerifyHmac(byte[] secret, string alg, byte[] input, byte[] signature)
     {
         if (!Algs.TryGetValue(alg, out var spec) || spec[2] != "hmac") return false;
+        if (secret == null || secret.Length < HmacMinimumSecret(alg)) return false;
         try
         {
             var mac = spec[1] switch

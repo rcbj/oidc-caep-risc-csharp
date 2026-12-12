@@ -220,7 +220,16 @@ public static class IdToken
         {
             throw new OidcError("signature", "the ID token is not a compact JWS: " + err.Message, err);
         }
-        if (alg.StartsWith("HS", StringComparison.Ordinal)) return JwsCrypto.VerifyHmac(secret, alg, input, signature);
+        if (alg.StartsWith("HS", StringComparison.Ordinal))
+        {
+            // RFC 7518 section 3.2: the key must be at least the hash's size. Checked before the MAC.
+            var minimum = JwsCrypto.HmacMinimumSecret(alg);
+            if (minimum > 0 && secret.Length < minimum)
+            {
+                throw new OidcError("signature", "the ID token was refused: the client secret is " + secret.Length + " octets; " + alg + " needs at least " + minimum + " (RFC 7518 section 3.2)");
+            }
+            return JwsCrypto.VerifyHmac(secret, alg, input, signature);
+        }
         var header = Part(token, 0);
         var kid = header.GetValueOrDefault("kid") as string;
         var keys = Candidates(jwks, alg, kid);

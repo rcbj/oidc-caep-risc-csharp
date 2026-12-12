@@ -1,6 +1,6 @@
 # oidc-caep-risc-csharp
 
-A confidential OpenID Connect relying party for a traditional .NET application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The library uses the .NET base class library for HTTP, JSON, RSA (PKCS#1 and PSS), ECDSA (P-1363), and HMAC. EdDSA and Ed25519 are named where a provider advertises them and are not verified in this runtime.
+A confidential OpenID Connect relying party for a traditional .NET application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The algorithms it verifies are listed under [Signature algorithms](#signature-algorithms).
 
 JSON configuration keys match the Python library `oidc-caep-risc`. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -32,7 +32,7 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 | `par` | `auto` | `auto` pushes the authorization request when the provider has a PAR endpoint, `always` requires one (creation fails without it), `never` does not push. When discovery says `require_pushed_authorization_requests: true`, `never` fails at creation and `auto` always pushes. |
 | `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` lists ES256; `always` fails at creation otherwise; `never` sends no proofs. |
 | `dpopKey` | none | A PEM P-256 private key (inline, `file:`, `env:`, or a path) for the DPoP proofs, for an application that runs several processes. Without it the key pair is generated when the relying party is created and held in memory only. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, intersected with the provider's `id_token_signing_alg_values_supported`; creation fails when the intersection is empty. `none` is never accepted. A symmetric algorithm (HS256, HS384, HS512) is accepted only when named here. |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, intersected with the provider's `id_token_signing_alg_values_supported`; creation fails when the intersection is empty. `none` is never accepted. A symmetric algorithm (HS256, HS384, HS512) is accepted only when named here, and the client secret must then be at least 32, 48 or 64 octets (RFC 7518 section 3.2). |
 | `idTokenSignedResponseAlg` | none | Pins one algorithm; the provider must advertise it. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt`, and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks each only when present. |
 | `acrValues` | none | `acr_values` (a string or a list) sent on every authorization request; `AuthorizeOptions.AcrValues` overrides it per request. When `acr_values` was sent, the code exchange's ID token must carry an `acr` that is one of them. The refresh path does not re-check `acr`. |
@@ -43,13 +43,45 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 
 ## Signature algorithms
 
-ID tokens (`IdToken`) and Security Event Tokens (`SecEvent`) verify with every algorithm in `SignatureAlgorithms.Jws`: RS256, RS384, RS512, PS256, PS384, PS512 (RSA, 2048 bits or more), ES256, ES384, ES512, ES256K (RFC 8812), EdDSA (RFC 8037) on Ed25519 and Ed448 (the published key's `crv` decides, and must be the curve of the key used), `Ed25519`, ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204, `AKP` keys of RFC 9964), SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s (FIPS 205), and the composites ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384, ML-DSA-44-Ed25519, ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (draft-ietf-jose-pq-composite-sigs; both the -07 and the -03 ECDSA encodings are read, and both halves must verify). The algorithm comes from this list and the key, never from the token alone: the key's `kty` must suit it, and an `AKP` key's `alg` must name it.
+Every signature the library checks goes through one verifier: ID Tokens and signed UserInfo (`IdToken`), and Security Event Tokens (`SecEvent`). Its list is `SignatureAlgorithms.Jws` plus, for ID Tokens only, the three HMAC algorithms.
 
-HS256, HS384 and HS512 are accepted for ID tokens only, and only when `idTokenSigningAlgs` names them; a Security Event Token signed with a shared secret is refused. Client assertions (`private_key_jwt`) are signed with RS*, PS* or ES256/384/512.
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5, SHA-256 | Security Event Tokens, ID Tokens, signed UserInfo | RSA key, 2048 bits or more |
+| `RS384` | RSASSA-PKCS1-v1_5, SHA-384 | Security Event Tokens, ID Tokens, signed UserInfo | RSA key, 2048 bits or more |
+| `RS512` | RSASSA-PKCS1-v1_5, SHA-512 | Security Event Tokens, ID Tokens, signed UserInfo | RSA key, 2048 bits or more |
+| `PS256` | RSASSA-PSS, SHA-256 | Security Event Tokens, ID Tokens, signed UserInfo | RSA key, 2048 bits or more |
+| `PS384` | RSASSA-PSS, SHA-384 | Security Event Tokens, ID Tokens, signed UserInfo | RSA key, 2048 bits or more |
+| `PS512` | RSASSA-PSS, SHA-512 | Security Event Tokens, ID Tokens, signed UserInfo | RSA key, 2048 bits or more |
+| `ES256` | ECDSA P-256, SHA-256 | Security Event Tokens, ID Tokens, signed UserInfo | EC key, `crv` P-256 |
+| `ES384` | ECDSA P-384, SHA-384 | Security Event Tokens, ID Tokens, signed UserInfo | EC key, `crv` P-384 |
+| `ES512` | ECDSA P-521, SHA-512 | Security Event Tokens, ID Tokens, signed UserInfo | EC key, `crv` P-521 |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | Security Event Tokens, ID Tokens, signed UserInfo | EC key, `crv` secp256k1; BouncyCastle |
+| `EdDSA` | EdDSA (RFC 8037) | Security Event Tokens, ID Tokens, signed UserInfo | Ed25519 and Ed448: the key's `crv` decides and must be the curve of the key used; BouncyCastle |
+| `Ed25519` | EdDSA on Ed25519 (RFC 9864) | Security Event Tokens, ID Tokens, signed UserInfo | OKP key, `crv` Ed25519; BouncyCastle |
+| `ML-DSA-44` | ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens, ID Tokens, signed UserInfo | `AKP` key whose `alg` is ML-DSA-44; BouncyCastle |
+| `ML-DSA-65` | ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens, ID Tokens, signed UserInfo | `AKP` key whose `alg` is ML-DSA-65; BouncyCastle |
+| `ML-DSA-87` | ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens, ID Tokens, signed UserInfo | `AKP` key whose `alg` is ML-DSA-87; BouncyCastle |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205) | Security Event Tokens, ID Tokens, signed UserInfo | `AKP` key; BouncyCastle |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205) | Security Event Tokens, ID Tokens, signed UserInfo | `AKP` key; BouncyCastle |
+| `ML-DSA-44-ES256` | Composite ML-DSA + ECDSA P-256 | Security Event Tokens, ID Tokens, signed UserInfo | draft name; -07 and -03 encodings |
+| `ML-DSA-65-ES256` | Composite ML-DSA + ECDSA P-256 | Security Event Tokens, ID Tokens, signed UserInfo | draft name; -07 and -03 encodings |
+| `ML-DSA-65-ES384` | Composite ML-DSA + ECDSA P-384 | Security Event Tokens, ID Tokens, signed UserInfo | draft name; -07 and -03 encodings |
+| `ML-DSA-87-ES384` | Composite ML-DSA + ECDSA P-384 | Security Event Tokens, ID Tokens, signed UserInfo | draft name; -07 and -03 encodings |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA + Ed25519 | Security Event Tokens, ID Tokens, signed UserInfo | draft name; -07 and -03 encodings |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA + Ed25519 | Security Event Tokens, ID Tokens, signed UserInfo | -03 name |
+| `ML-DSA-87-Ed448` | Composite ML-DSA + Ed448 | Security Event Tokens, ID Tokens, signed UserInfo | -03 name |
+| `HS256` | HMAC SHA-256 | ID Tokens, signed UserInfo | only when `idTokenSigningAlgs` names it; client secret at least 32 octets |
+| `HS384` | HMAC SHA-384 | ID Tokens, signed UserInfo | only when `idTokenSigningAlgs` names it; client secret at least 48 octets |
+| `HS512` | HMAC SHA-512 | ID Tokens, signed UserInfo | only when `idTokenSigningAlgs` names it; client secret at least 64 octets |
 
-`at_hash` and `c_hash` use iya-sts's hash per algorithm (`IdToken.ClaimHash`), an explicit table: SHA-256 for *256, ES256K, ML-DSA-44, both SLH-DSA and ML-DSA-44/65-ES256; SHA-384 for *384, ML-DSA-65 and ML-DSA-65/87-ES384; SHA-512 for *512, EdDSA (both curves), Ed25519, ML-DSA-87 and the Ed25519 composites; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else.
-
-RSA and ECDSA on the NIST curves use .NET's own cryptography. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006). The test suite runs every vector in `tests/*/vectors` (made by iya-sts's signer; see its README) and fails when a listed algorithm has no vector that verifies.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): the -07 and the -03 ECDSA encodings are both accepted, and both halves must verify. ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 are -03 names. ML-DSA-44, ML-DSA-65 and ML-DSA-87 are registered (RFC 9964); the composite names are draft names.
+- **Keys**: the algorithm comes from this list and the key, never from the token alone. The key is chosen by `kid` when the header names one and must fit the algorithm: the RSA `kty`, the EC `crv`, the OKP `crv`, an `AKP` key's `alg`. RSA keys under 2048 bits are refused.
+- **Refused**: `none`, any algorithm not in the table, and HS256/HS384/HS512 on a Security Event Token (a transmitter signs with its private key). An ID Token algorithm is also accepted only when `idTokenSigningAlgs` allows it and the provider advertises it.
+- **HMAC client secret**: for HS256, HS384 and HS512 the client secret is the key and must be at least the hash's size in octets: 32, 48 or 64 (RFC 7518 section 3.2). The length counted is the secret's UTF-8 octets. A shorter one refuses every HMAC ID Token before the MAC is computed, with "the client secret is N octets; HS256 needs at least 32 (RFC 7518 section 3.2)". A client registered with a shorter secret needs a new one from the provider.
+- **`at_hash` and `c_hash`** use iya-sts's hash per algorithm (`IdToken.ClaimHash`), an explicit table: SHA-256 for RS256, PS256, ES256, HS256, ES256K, ML-DSA-44, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for RS384, PS384, ES384, HS384, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for RS512, PS512, ES512, HS512, EdDSA (both curves), Ed25519, ML-DSA-87, ML-DSA-44-Ed25519 and ML-DSA-65-Ed25519; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else.
+- **Runtime**: .NET 10 (`net10.0`). RSA, ECDSA on the NIST curves and HMAC use .NET's own cryptography. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006).
+- **Interop**: `tests/IyaSec.OidcCaepRisc.Tests/vectors` holds vectors produced by iya-sts's own signer (see its README). `SignatureVectorTests` runs every one through the ID Token check and the Security Event Token check, and `EveryListedAlgorithmHasAVectorThatVerifies` fails when an allowed algorithm has no passing vector. Client assertions (`private_key_jwt`) are signed with RS*, PS* or ES256/384/512.
 
 ## Embedded PEP
 

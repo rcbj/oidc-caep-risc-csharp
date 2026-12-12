@@ -100,6 +100,61 @@ public class SignatureVectorTests
         Assert.All(new[] { "HS256", "HS384", "HS512" }, alg => Assert.Contains(alg, proven));
     }
 
+    static string HmacToken(string alg, byte[] secret)
+    {
+        static string B64(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var input = B64(Encoding.UTF8.GetBytes("{\"alg\":\"" + alg + "\",\"typ\":\"JWT\"}")) + "." + B64(Encoding.UTF8.GetBytes("{\"sub\":\"user-1\"}"));
+        var data = Encoding.ASCII.GetBytes(input);
+        var mac = alg switch
+        {
+            "HS384" => System.Security.Cryptography.HMACSHA384.HashData(secret, data),
+            "HS512" => System.Security.Cryptography.HMACSHA512.HashData(secret, data),
+            _ => System.Security.Cryptography.HMACSHA256.HashData(secret, data),
+        };
+        return input + "." + B64(mac);
+    }
+
+    /// <summary>RFC 7518 section 3.2: an HMAC key at least the hash's size, refused before the MAC is computed.</summary>
+    [Theory]
+    [InlineData("HS256", 32)]
+    [InlineData("HS384", 48)]
+    [InlineData("HS512", 64)]
+    public void HmacRefusesASecretShorterThanTheHash(string alg, int minimum)
+    {
+        var shortSecret = Encoding.UTF8.GetBytes(new string('s', minimum - 1));
+        var err = Assert.Throws<OidcError>(() => IdToken.SignatureVerifies(HmacToken(alg, shortSecret), alg, Array.Empty<Dictionary<string, object?>>(), shortSecret));
+        Assert.Equal("signature", err.Code);
+        Assert.Contains("the client secret is " + (minimum - 1) + " octets; " + alg + " needs at least " + minimum + " (RFC 7518 section 3.2)", err.Message);
+        Assert.False(JwsCrypto.VerifyHmac(shortSecret, alg, Encoding.ASCII.GetBytes("a.b"), new byte[minimum]));
+
+        var exact = Encoding.UTF8.GetBytes(new string('s', minimum));
+        Assert.True(IdToken.SignatureVerifies(HmacToken(alg, exact), alg, Array.Empty<Dictionary<string, object?>>(), exact));
+        Assert.Equal(minimum, JwsCrypto.HmacMinimumSecret(alg));
+    }
+
+    [Fact]
+    public void HmacSecretLengthCountsOctetsNotCharacters()
+    {
+        // 16 two-octet characters: 32 octets, enough for HS256 although only 16 characters long.
+        var secret = Encoding.UTF8.GetBytes(new string('\u00e9', 16));
+        Assert.Equal(32, secret.Length);
+        Assert.True(IdToken.SignatureVerifies(HmacToken("HS256", secret), "HS256", Array.Empty<Dictionary<string, object?>>(), secret));
+    }
+
+    [Fact]
+    public void ValidateRefusesAnHmacIdTokenWithAShortClientSecret()
+    {
+        var secret = new string('s', 31);
+        var checks = new Dictionary<string, object?>
+        {
+            ["clientSecret"] = secret,
+            ["algorithms"] = new List<object?> { "HS256" },
+            ["jwks"] = new List<object?>(),
+        };
+        var err = Assert.ThrowsAny<OidcError>(() => IdToken.Validate(HmacToken("HS256", Encoding.UTF8.GetBytes(secret)), checks));
+        Assert.Contains("HS256 needs at least 32", err.Message);
+    }
+
     [Fact]
     public void EveryListedAlgorithmCanBeAcceptedForIdTokens()
     {
