@@ -8,59 +8,65 @@ using System.Text;
 namespace IyaSec.Oidc;
 
 /// <summary>
-/// DPoP (RFC 9449) proofs signed with one ES256 (P-256) key. The key is generated when the
-/// relying party is created and held in memory only, unless the <c>dpopKey</c> setting names a
-/// PEM private key (for an application that runs several processes). The latest
-/// <c>DPoP-Nonce</c> each server origin gave is remembered and sent on the next proof to it.
+/// DPoP (RFC 9449) proofs signed with one key. The key is generated when the relying party is
+/// created and held in memory only (P-256, ES256, unless <c>dpopAlg</c> names another algorithm),
+/// or read from the <c>dpopKey</c> setting (PEM or private JWK), for an application that runs
+/// several processes. Every algorithm iya-sts accepts for DPoP is offered: RS256/384/512,
+/// PS256/384/512, ES256/384/512, ES256K, EdDSA on Ed25519, ML-DSA, SLH-DSA and the composites
+/// (<see cref="JwsSigningKey"/>). EdDSA on Ed448 is refused: iya-sts refuses an Ed448 DPoP proof
+/// until rcbj/iya-sts#2708. The latest <c>DPoP-Nonce</c> each server origin gave is remembered and
+/// sent on the next proof to it.
 /// </summary>
 public sealed class Dpop : IDisposable
 {
-    /// <summary>The one proof algorithm this library signs with.</summary>
+    /// <summary>The default proof algorithm (a generated P-256 key).</summary>
     public const string Algorithm = "ES256";
 
-    readonly ECDsa key;
+    /// <summary>The refusal of an Ed448 DPoP key.</summary>
+    public const string Ed448Refused = "DPoP with an Ed448 key (EdDSA) is refused: iya-sts refuses an Ed448 DPoP proof until rcbj/iya-sts#2708; use an Ed25519, EC, RSA or post-quantum key";
+
+    readonly JwsSigningKey key;
     readonly Dictionary<string, object?> jwk;
     readonly ConcurrentDictionary<string, string> nonces = new(StringComparer.Ordinal);
 
-    /// <summary>A signer over a new P-256 key pair, or over the PEM private key given.</summary>
-    /// <param name="pem">A PEM P-256 private key (PKCS#8 or SEC 1), or null to generate one.</param>
-    public Dpop(string? pem = null)
+    /// <summary>A signer over a new P-256 key pair, or over the private key given.</summary>
+    /// <param name="pem">A PEM private key or private JWK, or null to generate a P-256 key.</param>
+    public Dpop(string? pem = null) : this(pem, null, null) { }
+
+    /// <summary>
+    /// A signer over <paramref name="keyText"/> (PEM or private JWK), or over a new key for
+    /// <paramref name="alg"/> (default ES256). <paramref name="alg"/>, when given, must fit the key;
+    /// <paramref name="advertised"/> (the provider's <c>dpop_signing_alg_values_supported</c>), when
+    /// not null, must list the algorithm used.
+    /// </summary>
+    public Dpop(string? keyText, string? alg, IEnumerable<string>? advertised)
     {
-        if (string.IsNullOrEmpty(pem))
+        try
         {
-            key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            key = string.IsNullOrEmpty(keyText) ? JwsSigningKey.Generate(string.IsNullOrEmpty(alg) ? Algorithm : alg) : JwsSigningKey.Parse(keyText);
         }
-        else
+        catch (ArgumentException err)
         {
-            try
-            {
-                key = ECDsa.Create();
-                key.ImportFromPem(pem);
-            }
-            catch (Exception err)
-            {
-                throw new OidcError("config", "dpopKey is not a PEM EC private key: " + err.Message, err);
-            }
-            if (key.KeySize != 256)
-            {
-                key.Dispose();
-                throw new OidcError("config", "dpopKey must be a P-256 key (ES256)");
-            }
+            throw new OidcError("config", (string.IsNullOrEmpty(keyText) ? "dpopAlg " : "dpopKey ") + "cannot be used: " + err.Message, err);
         }
-        var point = key.ExportParameters(false).Q;
-        jwk = new Dictionary<string, object?>
+        if (key.Kty == "OKP" && key.Curve == "Ed448") throw new OidcError("config", Ed448Refused);
+        try
         {
-            ["kty"] = "EC",
-            ["crv"] = "P-256",
-            ["x"] = Codec.B64UrlEncode(point.X!),
-            ["y"] = Codec.B64UrlEncode(point.Y!),
-        };
-        // RFC 7638: the required members in lexicographic order, no whitespace.
-        var canonical = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + jwk["x"] + "\",\"y\":\"" + jwk["y"] + "\"}";
-        Thumbprint = Codec.B64UrlEncode(Codec.Sha256(Encoding.UTF8.GetBytes(canonical)));
+            ProofAlgorithm = key.Choose(alg, advertised, "dpopAlg");
+        }
+        catch (ArgumentException err)
+        {
+            throw new OidcError(advertised != null && (string.IsNullOrEmpty(alg) || key.Algorithms.Contains(alg)) ? "discovery" : "config", "DPoP: " + err.Message, err);
+        }
+        jwk = new Dictionary<string, object?>();
+        foreach (var member in key.PublicJwk()) jwk[member.Key] = member.Value!.GetValue<string>();
+        Thumbprint = key.Thumbprint();
     }
 
-    /// <summary>The public key as a JWK (kty, crv, x, y).</summary>
+    /// <summary>The algorithm every proof is signed with.</summary>
+    public string ProofAlgorithm { get; }
+
+    /// <summary>The public key as a JWK (RSA n/e, EC crv/x/y, OKP crv/x, or AKP alg/pub).</summary>
     public IReadOnlyDictionary<string, object?> PublicJwk => jwk;
 
     /// <summary>The RFC 7638 SHA-256 thumbprint of the public key: the value of <c>dpop_jkt</c>.</summary>
@@ -79,7 +85,7 @@ public sealed class Dpop : IDisposable
         var header = new Dictionary<string, object?>
         {
             ["typ"] = "dpop+jwt",
-            ["alg"] = Algorithm,
+            ["alg"] = ProofAlgorithm,
             ["jwk"] = jwk,
         };
         var payload = new Dictionary<string, object?>
@@ -96,7 +102,7 @@ public sealed class Dpop : IDisposable
         }
         var input = Codec.B64UrlEncode(Encoding.UTF8.GetBytes(Jsons.Write(header)))
             + "." + Codec.B64UrlEncode(Encoding.UTF8.GetBytes(Jsons.Write(payload)));
-        var signature = key.SignData(Encoding.ASCII.GetBytes(input), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        var signature = key.Sign(ProofAlgorithm, Encoding.ASCII.GetBytes(input));
         return input + "." + Codec.B64UrlEncode(signature);
     }
 
@@ -136,8 +142,8 @@ public sealed class Dpop : IDisposable
     }
 
     /// <summary>The private key as PKCS#8 PEM, so a thumbprint can use <c>SigningKey.PemThumbprint</c>.</summary>
-    public string ExportPkcs8Pem() => key.ExportPkcs8PrivateKeyPem();
+    public string ExportPkcs8Pem() => key.ExportPkcs8Pem();
 
     /// <summary>Releases the key.</summary>
-    public void Dispose() => key.Dispose();
+    public void Dispose() { }
 }

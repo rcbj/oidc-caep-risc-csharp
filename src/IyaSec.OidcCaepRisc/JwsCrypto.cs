@@ -9,7 +9,7 @@ namespace IyaSec.Oidc;
 /// <summary>
 /// JWS sign and verify. Verification covers every algorithm in <see cref="SignatureAlgorithms.Jws"/>
 /// (RSA, ECDSA including ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA, composite ML-DSA),
-/// plus HMAC when an ID token names it. Client assertions are signed with RSA or ECDSA only.
+/// plus HMAC when an ID token names it. The relying party signs with <see cref="JwsSigningKey"/>.
 /// </summary>
 public static class JwsCrypto
 {
@@ -116,6 +116,12 @@ public static class JwsCrypto
         throw new OidcError("signature", "the key type " + kind + " cannot be read");
     }
 
+    /// <summary>
+    /// Reads an RSA or NIST-curve EC private key for <paramref name="alg"/> (RS*, PS*, ES256/384/512).
+    /// The relying party itself signs with <see cref="JwsSigningKey"/>, which offers every algorithm;
+    /// this stays for callers of the older API, with the same key checks (curve by OID, RSA of 2048
+    /// bits or more).
+    /// </summary>
     public static Material LoadPrivateKey(string pem, string alg)
     {
         if (!Algs.TryGetValue(alg, out var spec))
@@ -124,39 +130,22 @@ public static class JwsCrypto
         }
         if (spec[0] is not ("RSA" or "EC") || spec[2] == "jwk")
         {
-            throw new OidcError("config", "the private key could not be read as " + alg + ": client assertions are signed with RS*, PS* or ES256/384/512 only");
+            throw new OidcError("config", "the private key could not be read as " + alg + ": this method reads RS*, PS* or ES256/384/512 keys; use JwsSigningKey for the others");
         }
-        Material key;
+        JwsSigningKey signer;
         try
         {
-            if (spec[0] == "RSA")
-            {
-                var rsa = RSA.Create();
-                rsa.ImportFromPem(pem);
-                key = new Material(rsa, null, "RSA");
-            }
-            else
-            {
-                var ec = ECDsa.Create();
-                ec.ImportFromPem(pem);
-                key = new Material(null, ec, "EC");
-            }
+            signer = JwsSigningKey.Parse(pem);
         }
-        catch (Exception err)
+        catch (ArgumentException err)
         {
             throw new OidcError("config", "the private key could not be read as " + alg + ": " + err.Message, err);
         }
-        if (spec[0] == "EC" && key.Ec != null)
+        if (!signer.Algorithms.Contains(alg) || (signer.Rsa == null && signer.Ec == null))
         {
-            int field = key.Ec.KeySize;
-            var expected = field == 256 ? "ES256" : field == 384 ? "ES384" : field == 521 ? "ES512" : "";
-            if (expected != alg)
-            {
-                key.Dispose();
-                throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg);
-            }
+            throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg);
         }
-        return key;
+        return new Material(signer.Rsa, signer.Ec, signer.Rsa != null ? "RSA" : "EC");
     }
 
     public static string SignCompact(IDictionary<string, object?> header, IDictionary<string, object?> payload, Material key, string alg)
