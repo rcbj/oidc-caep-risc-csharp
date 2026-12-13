@@ -12,6 +12,8 @@ A `pep` section, off unless present, wires `IyaSec.IyaPep` 0.1.0 (`PepWiring`). 
 
 Signature algorithms: the README's "Signature algorithms" section is the one list (table, notes, HMAC minimum, `at_hash`/`c_hash` table); the docs site shows it because its home page is the README. Keep it the only list. `SignatureAlgorithms.cs` (the same file in the four C# libraries; change it in all of them) holds the verifier; `SignatureVectorTests` runs iya-sts's interop vectors in `tests/*/vectors` (data only) and fails when a listed algorithm has no vector that verifies. HS256/384/512 are for ID tokens only, and the client secret must be at least 32/48/64 octets (RFC 7518 section 3.2), checked in `IdToken.SignatureVerifies` before the MAC (`JwsCrypto.HmacMinimumSecret`; `JwsCrypto.VerifyHmac` also returns false), the same rule as the Node and C libraries; a client registered with a shorter secret must be given a new one. `at_hash`/`c_hash` use the explicit per-algorithm table `IdToken.ClaimHashes`, never a rule read from the digits in the name.
 
+What the library signs and encrypts: the same README section's `### Signed by the library` (DPoP proofs, `Dpop`, ES256 only; the `private_key_jwt` assertion, `ClientAuth.Apply` with `privateKeyAlg`, keys checked by `JwsCrypto.LoadPrivateKey`) and the README's [Encryption algorithms](README.md#encryption-algorithms) section (no encryption or decryption; a JWE is refused; the other cryptography). Both are read from the code: change them with `Dpop`, `ClientAuth`, `JwsCrypto` or `Codec`.
+
 ## Layout
 
 | Path | What it is |

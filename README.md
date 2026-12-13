@@ -43,6 +43,8 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 
 ## Signature algorithms
 
+### Verified
+
 Every signature the library checks goes through one verifier: ID Tokens and signed UserInfo (`IdToken`), and Security Event Tokens (`SecEvent`). Its list is `SignatureAlgorithms.Jws` plus, for ID Tokens only, the three HMAC algorithms.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -82,6 +84,22 @@ Every signature the library checks goes through one verifier: ID Tokens and sign
 - **`at_hash` and `c_hash`** use iya-sts's hash per algorithm (`IdToken.ClaimHash`), an explicit table: SHA-256 for RS256, PS256, ES256, HS256, ES256K, ML-DSA-44, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s, ML-DSA-44-ES256 and ML-DSA-65-ES256; SHA-384 for RS384, PS384, ES384, HS384, ML-DSA-65, ML-DSA-65-ES384 and ML-DSA-87-ES384; SHA-512 for RS512, PS512, ES512, HS512, EdDSA (both curves), Ed25519, ML-DSA-87, ML-DSA-44-Ed25519 and ML-DSA-65-Ed25519; SHAKE256 with 114 octets of output for ML-DSA-87-Ed448; SHA-256 for anything else.
 - **Runtime**: .NET 10 (`net10.0`). RSA, ECDSA on the NIST curves and HMAC use .NET's own cryptography. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006).
 - **Interop**: `tests/IyaSec.OidcCaepRisc.Tests/vectors` holds vectors produced by iya-sts's own signer (see its README). `SignatureVectorTests` runs every one through the ID Token check and the Security Event Token check, and `EveryListedAlgorithmHasAVectorThatVerifies` fails when an allowed algorithm has no passing vector. Client assertions (`private_key_jwt`) are signed with RS*, PS* or ES256/384/512.
+
+### Signed by the library
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| DPoP proofs (RFC 9449; `Dpop.Proof`): on every PAR and token request, and with `ath` on `ResourceRequest`, `UserInfo` and the Shared Signals transmitter calls | `ES256` only (`Dpop.Algorithm`) | `ES256` | EC with a 256-bit key: generated on `ECCurve.NamedCurves.nistP256` at creation, or `dpopKey` (PEM; a key that is not 256 bits is refused) | `dpop` `auto` (used when the provider's `dpop_signing_alg_values_supported` lists `ES256`), `always`, `never`; `dpopKey`. Header `typ` `dpop+jwt`, `alg`, `jwk`; claims `jti` (32 random bytes), `htm`, `htu`, `iat`, `nonce` when the origin gave one, `ath` with an access token |
+| `private_key_jwt` client assertion (RFC 7523; `ClientAuth.Apply`): on the token request and the PAR request | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512` (.NET `RSASignaturePadding.Pss`: MGF1 with the same hash, salt = hash length), `ES256`, `ES384`, `ES512` (`r \|\| s`) | `RS256` | RSA (PEM; any size: the library sets no minimum); EC whose key size matches the algorithm (256 for `ES256`, 384 for `ES384`, 521 for `ES512`). `EdDSA`, `Ed25519`, HMAC and the post-quantum names are refused at creation (`client assertions are signed with RS*, PS* or ES256/384/512 only`) | `tokenEndpointAuthMethod` `private_key_jwt`, `privateKey` (PEM, read by `JwsCrypto.LoadPrivateKey`) and `privateKeyAlg`. Header `alg`, `typ` `JWT` (no `kid`); claims `iss` = `sub` = `clientId`, `aud` = the provider's `issuer`, `jti` (random GUID), `iat`, `exp` = `iat` + 60 |
+
+- The library signs no request object: with PAR the authorization parameters are posted as a form and the browser gets only `client_id` and `request_uri`; without PAR they go in the query string. `client_secret_basic` and `client_secret_post` send the secret and sign nothing.
+- The embedded PEP (a `pep` section) signs its own RFC 7523 assertion and DPoP proofs in the optional `IyaSec.IyaPep` package, not here: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more, from `pep.assertionKey`, which must not be the `private_key_jwt` key, the DPoP key or `ssf.clientKey` ([docs/remote-pep.md](docs/remote-pep.md)).
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It has no encryption key and asks for no encrypted ID Token or UserInfo; an encrypted (JWE, five-part) ID Token or UserInfo response is refused as `the ID token is not a compact JWS` (`IdToken`). The session token cache (`MemorySessionTokenStore`, `ISessionTokenStore`) holds tokens in memory, unencrypted; a store you supply is yours to protect. TLS is .NET's (`Http`).
+
+**Other cryptography:** PKCE `S256` (`Codec.CodeChallengeS256`; the provider must advertise `S256` when it lists methods); `state`, `nonce`, the code verifier, the session handle and DPoP `jti` are 32 bytes from `RandomNumberGenerator` (`Codec.RandomToken`); DPoP `ath` and the `dpop_jkt` RFC 7638 SHA-256 JWK thumbprint; `at_hash`/`c_hash` as above (`IdToken.ClaimHash`); HMAC ID token verification with the client secret, compared with `CryptographicOperations.FixedTimeEquals`.
 
 ## Embedded PEP
 
