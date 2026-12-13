@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="vectors\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="outbound\**\*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

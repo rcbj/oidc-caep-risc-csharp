@@ -17,7 +17,9 @@ public sealed class RelyingParty
 
     readonly Dictionary<string, object?> config;
     readonly Dictionary<string, object?> metadata;
-    readonly JwsCrypto.Material? key;
+    readonly JwsSigningKey? key;
+    readonly string assertionAlg;
+    readonly JweDecryptor? decryptor;
     readonly Dpop? dpop;
 #if IYA_PEP
     readonly Pep? pep;
@@ -39,14 +41,16 @@ public sealed class RelyingParty
         sessionGates[(StringComparer.Ordinal.GetHashCode(sessionId) & int.MaxValue) % sessionGates.Length];
 
 #if IYA_PEP
-    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop, Pep? pep)
+    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, (JwsSigningKey? Key, string Alg, JweDecryptor? Decryptor) keys, Dpop? dpop, Pep? pep)
 #else
-    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, JwsCrypto.Material? key, Dpop? dpop)
+    RelyingParty(Dictionary<string, object?> config, Dictionary<string, object?> metadata, (JwsSigningKey? Key, string Alg, JweDecryptor? Decryptor) keys, Dpop? dpop)
 #endif
     {
         this.config = config;
         this.metadata = metadata;
-        this.key = key;
+        key = keys.Key;
+        assertionAlg = keys.Alg;
+        decryptor = keys.Decryptor;
         this.dpop = dpop;
 #if IYA_PEP
         this.pep = pep;
@@ -153,15 +157,13 @@ public sealed class RelyingParty
         try
         {
             dpop = DpopFor(config, metadata);
-            JwsCrypto.Material? key = Text(config.GetValueOrDefault("privateKeyPem"))
-                ? JwsCrypto.LoadPrivateKey(Convert.ToString(config["privateKeyPem"])!, config.GetValueOrDefault("privateKeyAlg") == null ? "RS256" : Convert.ToString(config["privateKeyAlg"])!)
-                : null;
+            var keys = (AssertionKey(config, metadata, out var assertionAlg), assertionAlg, Decryptor(config));
 #if IYA_PEP
             pep = PepWiring.Build(config, metadata, dpop);
-            var party = new RelyingParty(config, metadata, key, dpop, pep);
+            var party = new RelyingParty(config, metadata, keys, dpop, pep);
             pep?.Start();
 #else
-            var party = new RelyingParty(config, metadata, key, dpop);
+            var party = new RelyingParty(config, metadata, keys, dpop);
 #endif
             return party;
         }
@@ -175,21 +177,99 @@ public sealed class RelyingParty
         }
     }
 
-    // dpop auto: proofs when the provider advertises ES256 in dpop_signing_alg_values_supported.
-    // always: creation fails when it does not. never: no proofs.
+    // The private_key_jwt key (PEM or private JWK) and its algorithm: privateKeyAlg when set (it
+    // must fit the key), else the key's own (RS256 for RSA, the curve's ES*, EdDSA, the AKP alg);
+    // either must be in token_endpoint_auth_signing_alg_values_supported when the provider lists it.
+    static JwsSigningKey? AssertionKey(Dictionary<string, object?> config, Dictionary<string, object?> metadata, out string alg)
+    {
+        alg = "";
+        if (!Text(config.GetValueOrDefault("privateKeyPem"))) return null;
+        JwsSigningKey signer;
+        try
+        {
+            signer = JwsSigningKey.Parse(Convert.ToString(config["privateKeyPem"])!);
+        }
+        catch (ArgumentException err)
+        {
+            throw new OidcError("config", "the private key could not be read: " + err.Message, err);
+        }
+        var requested = config.GetValueOrDefault("privateKeyAlg") as string;
+        var advertised = metadata.ContainsKey("token_endpoint_auth_signing_alg_values_supported")
+            ? Strings(metadata["token_endpoint_auth_signing_alg_values_supported"])
+            : null;
+        try
+        {
+            alg = signer.Choose(requested, advertised, "privateKeyAlg");
+        }
+        catch (ArgumentException err)
+        {
+            var mismatch = !string.IsNullOrEmpty(requested) && !signer.Algorithms.Contains(requested);
+            throw new OidcError(mismatch ? "config" : "discovery", "the private key could not be used: " + err.Message, err);
+        }
+        return signer;
+    }
+
+    // The client's JWE decryption keys (encryptionKeys), or null when none are configured.
+    static JweDecryptor? Decryptor(Dictionary<string, object?> config)
+    {
+        var raw = config.GetValueOrDefault("encryptionKeys");
+        if (raw == null) return null;
+        try
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(raw is string text ? text : Jsons.Write(raw));
+            var list = node is System.Text.Json.Nodes.JsonObject set && set["keys"] is System.Text.Json.Nodes.JsonArray inSet ? inSet
+                : node as System.Text.Json.Nodes.JsonArray ?? throw new ArgumentException("encryptionKeys must be a JWK Set or a list of private JWKs");
+            var jwks = list.Select(item => item as System.Text.Json.Nodes.JsonObject ?? throw new ArgumentException("every encryption key must be a JWK object")).ToList();
+            if (jwks.Count == 0) return null;
+            return new JweDecryptor(jwks, config.GetValueOrDefault("allowCbcJwe") is true);
+        }
+        catch (OidcError) { throw; }
+        catch (Exception err)
+        {
+            throw new OidcError("config", "encryptionKeys cannot be used: " + err.Message, err);
+        }
+    }
+
+    /// <summary>
+    /// The client's public encryption keys as a JWK Set (each with <c>use</c> <c>enc</c>, its
+    /// <c>kid</c> and, for AKP and HPKE keys, its <c>alg</c>), to register with the provider
+    /// (<c>jwks</c> or <c>jwks_uri</c>); null when no <c>encryptionKeys</c> are configured.
+    /// </summary>
+    public System.Text.Json.Nodes.JsonObject? EncryptionJwks() => decryptor?.PublicJwks();
+
+    /// <summary>
+    /// A new private encryption JWK for a JWE alg (RSA-OAEP-256, ECDH-ES*, ML-KEM-*, HPKE-*), for
+    /// <c>encryptionKeys</c>; publish its public half (<see cref="EncryptionJwks"/>).
+    /// </summary>
+    public static System.Text.Json.Nodes.JsonObject GenerateEncryptionKey(string alg, string kid) => JweDecryptor.GenerateKey(alg, kid);
+
+    /// <summary>The algorithm the <c>private_key_jwt</c> assertion is signed with, or null for a client secret method.</summary>
+    public string? ClientAssertionAlgorithm => key == null ? null : assertionAlg;
+
+    // dpop auto: proofs when the provider advertises the key's algorithm (ES256 for the generated
+    // key) in dpop_signing_alg_values_supported. always: creation fails when it does not. never: no proofs.
     static Dpop? DpopFor(Dictionary<string, object?> config, Dictionary<string, object?> metadata)
     {
         var mode = Convert.ToString(config["dpop"]);
         if (mode == "never") return null;
         var advertised = Strings(metadata.GetValueOrDefault("dpop_signing_alg_values_supported"));
-        if (!advertised.Contains(Dpop.Algorithm))
+        var keyText = config.GetValueOrDefault("dpopKey") as string;
+        var alg = config.GetValueOrDefault("dpopAlg") as string;
+        try
         {
-            if (mode != "always") return null;
+            return new Dpop(keyText, alg, advertised);
+        }
+        catch (OidcError err) when (err.Code == "discovery")
+        {
+            // auto drops DPoP silently only for the default key against a provider that does not
+            // list ES256; a configured dpopKey or dpopAlg the provider does not list is an error.
+            var configured = !string.IsNullOrEmpty(keyText) || !string.IsNullOrEmpty(alg);
+            if (mode != "always" && (!configured || advertised.Count == 0)) return null;
+            if (mode != "always") throw;
             throw new OidcError("discovery", advertised.Count == 0
                 ? "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported"
-                : "dpop is always, and the provider does not advertise ES256 for DPoP proofs (" + string.Join(", ", advertised) + ")");
+                : "dpop is always, and " + err.Message);
         }
-        return new Dpop(config.GetValueOrDefault("dpopKey") as string);
     }
 
     public Dictionary<string, string> Tls() => TlsOf(config);
@@ -607,6 +687,7 @@ public sealed class RelyingParty
 
     Dictionary<string, object?> ReadIdToken(string token, Dictionary<string, object?> extra)
     {
+        if (JweDecryptor.IsJwe(token)) token = Decrypt(token);
         var checks = new Dictionary<string, object?>
         {
             ["issuer"] = metadata["issuer"],
@@ -633,6 +714,35 @@ public sealed class RelyingParty
             checks["jwks"] = Keys(true, used);
             return IdToken.Validate(token, checks);
         }
+    }
+
+    // A nested JWT (OpenID Connect Core section 10.2, signed then encrypted): the JWE is opened
+    // with encryptionKeys and its plaintext must be a signed compact JWS, which the caller then
+    // validates like any ID token. Every decryption failure is one uniform error.
+    string Decrypt(string token)
+    {
+        if (decryptor == null) throw new OidcError("validation", "the provider sent an encrypted token, and no encryptionKeys are configured");
+        byte[] plain;
+        try
+        {
+            plain = decryptor.Decrypt(token);
+        }
+        catch (JweException err)
+        {
+            throw new OidcError("validation", err.Message, err);
+        }
+        string inner;
+        try
+        {
+            inner = new System.Text.UTF8Encoding(false, true).GetString(plain).Trim();
+        }
+        catch (Exception err)
+        {
+            throw new OidcError("validation", "the encrypted token does not hold a signed JWT", err);
+        }
+        var parts = inner.Split('.');
+        if (parts.Length != 3 || parts[2].Length == 0) throw new OidcError("validation", "the encrypted token does not hold a signed JWT (an unsigned or encrypted inner token is refused)");
+        return inner;
     }
 
     // The provider's keys, fetched once and shared. A forced refetch (an ID
@@ -715,7 +825,7 @@ public sealed class RelyingParty
             ["content-type"] = "application/x-www-form-urlencoded",
         };
         var fields = new Dictionary<string, object?>(body);
-        ClientAuth.Apply(config, key, fields, headers, Convert.ToString(metadata["issuer"])!);
+        ClientAuth.Apply(config, key, assertionAlg, fields, headers, Convert.ToString(metadata["issuer"])!);
         if (dpop != null) headers["DPoP"] = dpop.Proof("POST", url);
         var answer = Http.Send(url, "POST", headers, Encoding.UTF8.GetBytes(Codec.FormBody(fields)), Tls(), "protocol");
         object? parsed;
