@@ -13,7 +13,7 @@ namespace IyaSec.OidcCaepRisc.Tests;
 public sealed class ProviderFixture : IDisposable
 {
     public const string Client = "oidc-caep-risc-csharp-demo";
-    public const string Secret = "test-secret";
+    public const string Secret = "test-secret-long-enough-for-hs512-0123456789abcdefghijklmnopqrstu";
     public const string Scopes = "openid profile email offline_access ssf.read ssf.manage";
     public RSA ProviderKeys { get; } = RSA.Create(2048);
     public RSA ClientKeys { get; } = RSA.Create(2048);
@@ -147,6 +147,18 @@ public sealed class ProviderFixture : IDisposable
         {
             claims = new Dictionary<string, object?>(claims);
             foreach (var entry in State.UserInfoExtra) claims[entry.Key] = entry.Value;
+        }
+        if (claims != null && (State.UserInfoJwt || State.Encrypt != null))
+        {
+            // A signed UserInfo response (application/jwt), encrypted when the stub encrypts.
+            var signed = IdTokenOf(claims, false);
+            var raw = Encoding.ASCII.GetBytes(State.Encrypt != null ? State.Encrypt(signed) : signed);
+            exchange.Response.StatusCode = 200;
+            exchange.Response.ContentType = "application/jwt";
+            exchange.Response.ContentLength64 = raw.Length;
+            exchange.Response.OutputStream.Write(raw);
+            exchange.Response.Close();
+            return;
         }
         Json(exchange, claims == null ? 401 : 200, claims ?? new Dictionary<string, object?> { ["error"] = "invalid_token" });
     }
@@ -342,7 +354,7 @@ public sealed class ProviderFixture : IDisposable
         return new Dictionary<string, object?>
         {
             ["access_token"] = access, ["token_type"] = State.ForceTokenType ?? (State.Jkt != null ? "DPoP" : "Bearer"), ["expires_in"] = State.ExpiresIn,
-            ["refresh_token"] = refresh, ["id_token"] = token, ["scope"] = Scopes,
+            ["refresh_token"] = refresh, ["id_token"] = State.Encrypt != null ? State.Encrypt(token) : token, ["scope"] = Scopes,
         };
     }
 
@@ -448,6 +460,9 @@ public sealed class ProviderFixture : IDisposable
         public readonly Dictionary<string, Dictionary<string, string>> Pushed = new();
         // Issue #30's knobs. Reset() puts every one back.
         public bool RequirePar;
+        // Encrypts the ID token (and, with it, a signed UserInfo response) to the client: JWE tests.
+        public Func<string, string>? Encrypt;
+        public bool UserInfoJwt;
         public List<object?>? DpopAlgs;
         public List<object?>? IdAlgs;
         public string IdAlg = "RS256";
@@ -483,6 +498,7 @@ public sealed class ProviderFixture : IDisposable
         public void Reset()
         {
             Par = false; Corrupt = false; Aud = Client; Exp = null; BadAtHash = false;
+            Encrypt = null; UserInfoJwt = false;
             RequirePar = false; DpopAlgs = null; IdAlgs = null; IdAlg = "RS256"; Typ = "JWT"; NoAtHash = false;
             Acr = null; Iat = null; ExpiresIn = 300; ForceTokenType = null; TokenNonce = null; ResourceNonce = null; Jkt = null;
             TokenCalls = 0; TokenChallenges = 0; ResourceChallenges = 0; ParProofs = 0; UserInfoProofs = 0;

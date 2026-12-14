@@ -128,7 +128,8 @@ public class ClientProfileTests : IClassFixture<ProviderFixture>
         file["clientSecret"] = ProviderFixture.Secret;
         Assert.Equal(pem.Trim(), Config.ResolveConfig(FileOf(file), directory.FullName)["dpopKey"]);
         using var big = ECDsa.Create(ECCurve.NamedCurves.nistP384);
-        AssertMessage("P-256", () => RelyingParty.Create(With(ConfigMap(), "dpopKey", big.ExportPkcs8PrivateKeyPem())));
+        // A P-384 key signs ES384, which this provider does not advertise for DPoP.
+        AssertMessage(@"the P-384 key signs \(ES384\)", () => RelyingParty.Create(With(ConfigMap(), "dpopKey", big.ExportPkcs8PrivateKeyPem())));
     }
 
     [Fact]

@@ -15,15 +15,46 @@ public static class IdToken
         "token-introspection+jwt", "software-statement+jwt", "jwt-bearer",
     };
 
+    /// <summary>
+    /// The hash behind at_hash, c_hash and s_hash for each ID token algorithm. No standard defines it
+    /// for the post-quantum and composite algorithms, so this is iya-sts's table (the interop SPEC's
+    /// addendum), never a rule read from the digits in the name. EdDSA is SHA-512 on both curves, as
+    /// is the RFC 9864 name Ed25519. Anything not listed is SHA-256.
+    /// </summary>
+    static readonly Dictionary<string, string> ClaimHashes = new(StringComparer.Ordinal)
+    {
+        ["RS256"] = "SHA-256", ["PS256"] = "SHA-256", ["ES256"] = "SHA-256", ["HS256"] = "SHA-256", ["ES256K"] = "SHA-256",
+        ["RS384"] = "SHA-384", ["PS384"] = "SHA-384", ["ES384"] = "SHA-384", ["HS384"] = "SHA-384",
+        ["RS512"] = "SHA-512", ["PS512"] = "SHA-512", ["ES512"] = "SHA-512", ["HS512"] = "SHA-512",
+        ["EdDSA"] = "SHA-512", ["Ed25519"] = "SHA-512",
+        ["ML-DSA-44"] = "SHA-256", ["ML-DSA-65"] = "SHA-384", ["ML-DSA-87"] = "SHA-512",
+        ["SLH-DSA-SHA2-128s"] = "SHA-256", ["SLH-DSA-SHAKE-128s"] = "SHA-256",
+        ["ML-DSA-44-ES256"] = "SHA-256", ["ML-DSA-65-ES256"] = "SHA-256",
+        ["ML-DSA-65-ES384"] = "SHA-384", ["ML-DSA-87-ES384"] = "SHA-384",
+        ["ML-DSA-44-Ed25519"] = "SHA-512", ["ML-DSA-65-Ed25519"] = "SHA-512",
+        ["ML-DSA-87-Ed448"] = "SHAKE256-114",
+    };
+
+    /// <summary>The hash name <see cref="HashClaim"/> uses for an algorithm.</summary>
+    public static string ClaimHash(string? alg) => alg != null && ClaimHashes.TryGetValue(alg, out var name) ? name : "SHA-256";
+
+    /// <summary>base64url of the left half of H(ASCII value), H from <see cref="ClaimHash"/>.</summary>
     public static string HashClaim(string value, string alg)
     {
-        var name = alg is "EdDSA" or "Ed25519" ? "SHA-512" : alg != null && alg.Contains("384", StringComparison.Ordinal) ? "SHA-384" : alg != null && alg.Contains("512", StringComparison.Ordinal) ? "SHA-512" : "SHA-256";
-        var digest = name switch
+        var data = Encoding.UTF8.GetBytes(value);
+        byte[] digest;
+        switch (ClaimHash(alg))
         {
-            "SHA-384" => Codec.Sha384(Encoding.UTF8.GetBytes(value)),
-            "SHA-512" => Codec.Sha512(Encoding.UTF8.GetBytes(value)),
-            _ => Codec.Sha256(Encoding.UTF8.GetBytes(value)),
-        };
+            case "SHA-384": digest = Codec.Sha384(data); break;
+            case "SHA-512": digest = Codec.Sha512(data); break;
+            case "SHAKE256-114":
+                var shake = new Org.BouncyCastle.Crypto.Digests.ShakeDigest(256);
+                shake.BlockUpdate(data, 0, data.Length);
+                digest = new byte[114];
+                shake.OutputFinal(digest, 0, digest.Length);
+                break;
+            default: digest = Codec.Sha256(data); break;
+        }
         return Codec.B64UrlEncode(digest[..(digest.Length / 2)]);
     }
 
@@ -168,7 +199,15 @@ public static class IdToken
         }
     }
 
-    static bool SignatureOk(string token, string alg, List<Dictionary<string, object?>> jwks, string secret)
+    static bool SignatureOk(string token, string alg, List<Dictionary<string, object?>> jwks, string secret) =>
+        SignatureVerifies(token, alg, jwks, Encoding.UTF8.GetBytes(secret));
+
+    /// <summary>
+    /// The ID token's signature check alone: HS* against the client secret's octets, every other
+    /// algorithm against the provider's JWKS (a key of the right type, by kid when the header names
+    /// one). <see cref="Validate"/> runs it before the claim checks.
+    /// </summary>
+    public static bool SignatureVerifies(string token, string alg, IReadOnlyList<Dictionary<string, object?>> jwks, byte[] secret)
     {
         var parts = token.Split('.');
         var input = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
@@ -181,7 +220,16 @@ public static class IdToken
         {
             throw new OidcError("signature", "the ID token is not a compact JWS: " + err.Message, err);
         }
-        if (alg.StartsWith("HS", StringComparison.Ordinal)) return JwsCrypto.VerifyHmac(Encoding.UTF8.GetBytes(secret), alg, input, signature);
+        if (alg.StartsWith("HS", StringComparison.Ordinal))
+        {
+            // RFC 7518 section 3.2: the key must be at least the hash's size. Checked before the MAC.
+            var minimum = JwsCrypto.HmacMinimumSecret(alg);
+            if (minimum > 0 && secret.Length < minimum)
+            {
+                throw new OidcError("signature", "the ID token was refused: the client secret is " + secret.Length + " octets; " + alg + " needs at least " + minimum + " (RFC 7518 section 3.2)");
+            }
+            return JwsCrypto.VerifyHmac(secret, alg, input, signature);
+        }
         var header = Part(token, 0);
         var kid = header.GetValueOrDefault("kid") as string;
         var keys = Candidates(jwks, alg, kid);
@@ -205,7 +253,7 @@ public static class IdToken
         return false;
     }
 
-    static List<Dictionary<string, object?>> Candidates(List<Dictionary<string, object?>> jwks, string alg, string? kid)
+    static List<Dictionary<string, object?>> Candidates(IReadOnlyList<Dictionary<string, object?>> jwks, string alg, string? kid)
     {
         var spec = JwsCrypto.Alg(alg);
         var found = new List<Dictionary<string, object?>>();

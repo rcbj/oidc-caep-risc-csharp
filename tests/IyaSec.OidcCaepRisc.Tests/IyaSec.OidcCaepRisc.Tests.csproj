@@ -19,4 +19,9 @@
   <ItemGroup>
     <Content Include="authzen_cases.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <Content Include="vectors\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="outbound\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

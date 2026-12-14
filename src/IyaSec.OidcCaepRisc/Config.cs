@@ -91,7 +91,7 @@ public static class Config
         if (Truthy(doc.GetValueOrDefault("clientSecret"))) clientSecret = SecretValue(Convert.ToString(doc["clientSecret"])!, baseDir, "the client secret");
         if (needsSecret && string.IsNullOrEmpty(clientSecret)) throw new OidcError("config", method + " needs clientSecret");
         string? privateKeyPem = null;
-        if (Truthy(doc.GetValueOrDefault("privateKey"))) privateKeyPem = KeyValue(Convert.ToString(doc["privateKey"])!, baseDir, "the private key");
+        if (Truthy(doc.GetValueOrDefault("privateKey"))) privateKeyPem = KeyValue(KeyText(doc["privateKey"]), baseDir, "the private key");
         if (method == "private_key_jwt" && string.IsNullOrEmpty(privateKeyPem)) throw new OidcError("config", "private_key_jwt needs privateKey");
         var tlsCa = ReadTrust(doc.GetValueOrDefault("tlsCa"), baseDir);
         var postRaw = doc.ContainsKey("postLogoutRedirectUri") ? doc["postLogoutRedirectUri"] : doc.GetValueOrDefault("post_logout_redirect_uri");
@@ -126,7 +126,7 @@ public static class Config
         output["clientId"] = clientId;
         if (!string.IsNullOrEmpty(clientSecret)) output["clientSecret"] = clientSecret;
         if (!string.IsNullOrEmpty(privateKeyPem)) output["privateKeyPem"] = privateKeyPem;
-        output["privateKeyAlg"] = Truthy(doc.GetValueOrDefault("privateKeyAlg")) ? doc["privateKeyAlg"] : "RS256";
+        if (Truthy(doc.GetValueOrDefault("privateKeyAlg"))) output["privateKeyAlg"] = doc["privateKeyAlg"];
         output["tokenEndpointAuthMethod"] = method;
         output["redirectUri"] = CheckRedirect(redirectUri, "redirectUri");
         if (postLogout.Length > 0) output["postLogoutRedirectUri"] = CheckRedirect(postLogout, "postLogoutRedirectUri");
@@ -143,7 +143,13 @@ public static class Config
         {
             if (doc.TryGetValue(name, out var value) && value != null) output[name] = value;
         }
-        if (Truthy(doc.GetValueOrDefault("dpopKey"))) output["dpopKey"] = KeyValue(Convert.ToString(doc["dpopKey"])!, baseDir, "the DPoP key");
+        if (Truthy(doc.GetValueOrDefault("dpopKey"))) output["dpopKey"] = KeyValue(KeyText(doc["dpopKey"]), baseDir, "the DPoP key");
+        if (Truthy(doc.GetValueOrDefault("dpopAlg"))) output["dpopAlg"] = doc["dpopAlg"];
+        if (doc.TryGetValue("allowCbcJwe", out var cbc) && cbc != null) output["allowCbcJwe"] = cbc;
+        if (doc.TryGetValue("encryptionKeys", out var encKeys) && encKeys != null)
+            output["encryptionKeys"] = encKeys is string keysText && !keysText.TrimStart().StartsWith('{') && !keysText.TrimStart().StartsWith('[')
+                ? KeyValue(keysText, baseDir, "the encryption keys")
+                : encKeys;
         if (doc.ContainsKey("pep") && doc["pep"] != null)
         {
             output["pep"] = Jsons.Map(doc["pep"]) ?? throw new OidcError("config", "pep must be an object");
@@ -197,7 +203,7 @@ public static class Config
         output["par"] = Mode(output.GetValueOrDefault("par"), "par");
         output["dpop"] = Mode(output.GetValueOrDefault("dpop"), "dpop");
         if (!Truthy(output.GetValueOrDefault("dpopKey"))) output.Remove("dpopKey");
-        else if (output["dpopKey"] is not string) throw new OidcError("config", "dpopKey must be a PEM private key");
+        else if (output["dpopKey"] is not string) throw new OidcError("config", "dpopKey must be a PEM private key or a private JWK");
         output["clockToleranceSec"] = Seconds(output.GetValueOrDefault("clockToleranceSec"), 30, "clockToleranceSec");
         output["maxIdTokenAgeSec"] = Seconds(output.GetValueOrDefault("maxIdTokenAgeSec"), 600, "maxIdTokenAgeSec");
         if (Truthy(output.GetValueOrDefault("idTokenSignedResponseAlg")))
@@ -218,7 +224,13 @@ public static class Config
         var acrText = acr == null ? "" : Jsons.List(acr) is { } acrItems ? JoinScopes(acrItems) : Text(acr).Trim();
         if (acrText.Length > 0) output["acrValues"] = acrText;
         else output.Remove("acrValues");
-        if (!Truthy(output.GetValueOrDefault("privateKeyAlg"))) output["privateKeyAlg"] = "RS256";
+        if (!Truthy(output.GetValueOrDefault("privateKeyAlg"))) output.Remove("privateKeyAlg");
+        else if (output["privateKeyAlg"] is not string) throw new OidcError("config", "privateKeyAlg must name a JWS algorithm");
+        if (!Truthy(output.GetValueOrDefault("dpopAlg"))) output.Remove("dpopAlg");
+        else if (output["dpopAlg"] is not string) throw new OidcError("config", "dpopAlg must name a JWS algorithm");
+        if (output.GetValueOrDefault("allowCbcJwe") is { } cbcFlag && cbcFlag is not bool) throw new OidcError("config", "allowCbcJwe must be true or false");
+        if (!output.ContainsKey("allowCbcJwe") || output["allowCbcJwe"] == null) output["allowCbcJwe"] = false;
+        if (output.ContainsKey("encryptionKeys") && output["encryptionKeys"] == null) output.Remove("encryptionKeys");
         if (output.ContainsKey("pep"))
         {
             if (output["pep"] == null) output.Remove("pep");
@@ -295,8 +307,12 @@ public static class Config
         return raw;
     }
 
+    // A key given as a JSON object (a private JWK) is kept as its JSON text.
+    static string KeyText(object? value) => value is string text ? text : Jsons.Map(value) is { } map ? Jsons.Write(map) : Convert.ToString(value)!;
+
     static string KeyValue(string raw, string baseDir, string what)
     {
+        if (raw.TrimStart().StartsWith('{')) return raw;
         if (raw.StartsWith("env:", StringComparison.Ordinal) || raw.StartsWith("file:", StringComparison.Ordinal) || raw.Contains("-----BEGIN", StringComparison.Ordinal))
         {
             return SecretValue(raw, baseDir, what);

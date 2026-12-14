@@ -6,14 +6,15 @@ using System.Text;
 
 namespace IyaSec.Oidc;
 
-/// <summary>JWS sign and verify. HMAC is used only when an ID token names it. EdDSA is not available in this runtime.</summary>
+/// <summary>
+/// JWS sign and verify. Verification covers every algorithm in <see cref="SignatureAlgorithms.Jws"/>
+/// (RSA, ECDSA including ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA, composite ML-DSA),
+/// plus HMAC when an ID token names it. The relying party signs with <see cref="JwsSigningKey"/>.
+/// </summary>
 public static class JwsCrypto
 {
-    public static readonly IReadOnlyList<string> Supported = new[]
-    {
-        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
-        "ES256", "ES384", "ES512", "EdDSA", "Ed25519",
-    };
+    /// <summary>The asymmetric algorithms this library verifies (SETs, ID tokens).</summary>
+    public static readonly IReadOnlyList<string> Supported = SignatureAlgorithms.Jws;
 
     static readonly Dictionary<string, string[]> Algs = new()
     {
@@ -33,6 +34,15 @@ public static class JwsCrypto
         ["HS512"] = new[] { "oct", "SHA-512", "hmac" },
     };
 
+    static JwsCrypto()
+    {
+        // ES256K, ML-DSA, SLH-DSA and the composites: verified by SignatureAlgorithms from the JWK.
+        foreach (var alg in SignatureAlgorithms.Jws)
+        {
+            if (!Algs.ContainsKey(alg)) Algs[alg] = new[] { SignatureAlgorithms.JwsKeyType(alg)!, "", "jwk" };
+        }
+    }
+
     public static string[]? Alg(string? name) => name != null && Algs.TryGetValue(name, out var spec) ? spec : null;
 
     public sealed class Material : IDisposable
@@ -40,12 +50,15 @@ public static class JwsCrypto
         public RSA? Rsa { get; }
         public ECDsa? Ec { get; }
         public string Kind { get; }
+        /// <summary>The published JWK this key was read from, or null for a private key.</summary>
+        public IReadOnlyDictionary<string, object?>? Jwk { get; }
 
-        public Material(RSA? rsa, ECDsa? ec, string kind)
+        public Material(RSA? rsa, ECDsa? ec, string kind, IReadOnlyDictionary<string, object?>? jwk = null)
         {
             Rsa = rsa;
             Ec = ec;
             Kind = kind;
+            Jwk = jwk;
         }
 
         public void Dispose()
@@ -60,6 +73,7 @@ public static class JwsCrypto
         try
         {
             var kty = AsString(jwk, "kty");
+            if (kty is "OKP" or "AKP") return new Material(null, null, kty, jwk);
             if (kty == "RSA")
             {
                 var rsa = RSA.Create();
@@ -68,11 +82,12 @@ public static class JwsCrypto
                     Modulus = Unsigned(Codec.B64UrlDecode(AsString(jwk, "n") ?? "", "n")),
                     Exponent = Unsigned(Codec.B64UrlDecode(AsString(jwk, "e") ?? "", "e")),
                 });
-                return new Material(rsa, null, "RSA");
+                return new Material(rsa, null, "RSA", jwk);
             }
             if (kty == "EC")
             {
                 var curveName = AsString(jwk, "crv") ?? "";
+                if (curveName == "secp256k1") return new Material(null, null, "EC", jwk);
                 var curve = curveName switch
                 {
                     "P-256" => ECCurve.NamedCurves.nistP256,
@@ -85,7 +100,7 @@ public static class JwsCrypto
                 var y = Codec.B64UrlDecode(AsString(jwk, "y") ?? "", "y");
                 if (x.Length != size || y.Length != size) throw new ArgumentException("EC coordinate length");
                 var ec = ECDsa.Create(new ECParameters { Curve = curve, Q = new ECPoint { X = x, Y = y } });
-                return new Material(null, ec, "EC");
+                return new Material(null, ec, "EC", jwk);
             }
         }
         catch (OidcError)
@@ -101,47 +116,36 @@ public static class JwsCrypto
         throw new OidcError("signature", "the key type " + kind + " cannot be read");
     }
 
+    /// <summary>
+    /// Reads an RSA or NIST-curve EC private key for <paramref name="alg"/> (RS*, PS*, ES256/384/512).
+    /// The relying party itself signs with <see cref="JwsSigningKey"/>, which offers every algorithm;
+    /// this stays for callers of the older API, with the same key checks (curve by OID, RSA of 2048
+    /// bits or more).
+    /// </summary>
     public static Material LoadPrivateKey(string pem, string alg)
     {
         if (!Algs.TryGetValue(alg, out var spec))
         {
             throw new OidcError("config", "the private key could not be read as " + alg + ": unsupported algorithm");
         }
-        if (spec[0] == "OKP")
+        if (spec[0] is not ("RSA" or "EC") || spec[2] == "jwk")
         {
-            throw new OidcError("config", "the private key could not be read as " + alg + ": Ed25519 is not available in this runtime");
+            throw new OidcError("config", "the private key could not be read as " + alg + ": this method reads RS*, PS* or ES256/384/512 keys; use JwsSigningKey for the others");
         }
-        Material key;
+        JwsSigningKey signer;
         try
         {
-            if (spec[0] == "RSA")
-            {
-                var rsa = RSA.Create();
-                rsa.ImportFromPem(pem);
-                key = new Material(rsa, null, "RSA");
-            }
-            else
-            {
-                var ec = ECDsa.Create();
-                ec.ImportFromPem(pem);
-                key = new Material(null, ec, "EC");
-            }
+            signer = JwsSigningKey.Parse(pem);
         }
-        catch (Exception err)
+        catch (ArgumentException err)
         {
             throw new OidcError("config", "the private key could not be read as " + alg + ": " + err.Message, err);
         }
-        if (spec[0] == "EC" && key.Ec != null)
+        if (!signer.Algorithms.Contains(alg) || (signer.Rsa == null && signer.Ec == null))
         {
-            int field = key.Ec.KeySize;
-            var expected = field == 256 ? "ES256" : field == 384 ? "ES384" : field == 521 ? "ES512" : "";
-            if (expected != alg)
-            {
-                key.Dispose();
-                throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg);
-            }
+            throw new OidcError("config", "the private key could not be read as " + alg + ": key type does not match " + alg);
         }
-        return key;
+        return new Material(signer.Rsa, signer.Ec, signer.Rsa != null ? "RSA" : "EC");
     }
 
     public static string SignCompact(IDictionary<string, object?> header, IDictionary<string, object?> payload, Material key, string alg)
@@ -168,7 +172,7 @@ public static class JwsCrypto
         var spec = Algs[alg];
         try
         {
-            if (spec[2] == "eddsa") throw new OidcError("protocol", "the client assertion could not be signed: Ed25519 is not available in this runtime");
+            if (spec[2] is "eddsa" or "jwk") throw new OidcError("protocol", "the client assertion could not be signed: " + alg + " is verified but not signed by this library");
             if (spec[0] == "RSA" && key.Rsa != null)
             {
                 return key.Rsa.SignData(input, Hash(spec[1]), spec[2] == "pss" ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1);
@@ -191,7 +195,12 @@ public static class JwsCrypto
 
     public static bool Verify(Material key, string alg, byte[] input, byte[] signature)
     {
-        if (!Algs.TryGetValue(alg, out var spec) || spec[2] == "hmac" || spec[2] == "eddsa") return false;
+        if (!Algs.TryGetValue(alg, out var spec) || spec[2] == "hmac") return false;
+        if (key.Jwk != null)
+        {
+            var jwk = key.Jwk;
+            return SignatureAlgorithms.VerifyJws(alg, name => AsString(jwk, name), input, signature);
+        }
         try
         {
             if (spec[0] == "RSA" && key.Rsa != null)
@@ -210,9 +219,22 @@ public static class JwsCrypto
         }
     }
 
+    /// <summary>
+    /// The fewest secret octets an HMAC algorithm accepts: the hash's output size (RFC 7518
+    /// section 3.2), 32, 48 or 64; 0 for an algorithm that is not HMAC.
+    /// </summary>
+    public static int HmacMinimumSecret(string alg) =>
+        Algs.TryGetValue(alg, out var spec) && spec[2] == "hmac"
+            ? spec[1] switch { "SHA-384" => 48, "SHA-512" => 64, _ => 32 }
+            : 0;
+
+    /// <summary>
+    /// An HMAC JWS signature check. A secret shorter than the hash (RFC 7518 section 3.2) never verifies.
+    /// </summary>
     public static bool VerifyHmac(byte[] secret, string alg, byte[] input, byte[] signature)
     {
         if (!Algs.TryGetValue(alg, out var spec) || spec[2] != "hmac") return false;
+        if (secret == null || secret.Length < HmacMinimumSecret(alg)) return false;
         try
         {
             var mac = spec[1] switch

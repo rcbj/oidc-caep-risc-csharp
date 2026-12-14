@@ -1,6 +1,6 @@
 # oidc-caep-risc-csharp
 
-A confidential OpenID Connect relying party for a traditional .NET application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The library uses the .NET base class library for HTTP, JSON, RSA (PKCS#1 and PSS), ECDSA (P-1363), and HMAC. EdDSA and Ed25519 are named where a provider advertises them and are not verified in this runtime.
+A confidential OpenID Connect relying party for a traditional .NET application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The algorithms it verifies are listed under [Signature algorithms](docs/algorithms.md#signature-algorithms).
 
 JSON configuration keys match the Python library `oidc-caep-risc`. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -30,9 +30,13 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 | Setting | Default | Meaning |
 |---|---|---|
 | `par` | `auto` | `auto` pushes the authorization request when the provider has a PAR endpoint, `always` requires one (creation fails without it), `never` does not push. When discovery says `require_pushed_authorization_requests: true`, `never` fails at creation and `auto` always pushes. |
-| `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` lists ES256; `always` fails at creation otherwise; `never` sends no proofs. |
-| `dpopKey` | none | A PEM P-256 private key (inline, `file:`, `env:`, or a path) for the DPoP proofs, for an application that runs several processes. Without it the key pair is generated when the relying party is created and held in memory only. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, intersected with the provider's `id_token_signing_alg_values_supported`; creation fails when the intersection is empty. `none` is never accepted. A symmetric algorithm (HS256, HS384, HS512) is accepted only when named here. |
+| `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` lists the proof algorithm (ES256 for the generated key); `always` fails at creation otherwise; `never` sends no proofs. A configured `dpopKey` or `dpopAlg` the provider does not list fails at creation. |
+| `dpopKey` | none | A PEM private key or private JWK (inline, `file:`, `env:`, or a path) for the DPoP proofs, for an application that runs several processes. Without it the key pair is generated when the relying party is created and held in memory only. Any key type of [Signed by the library](docs/algorithms.md#signed-by-the-library) except Ed448 (rcbj/iya-sts#2708). |
+| `dpopAlg` | `ES256` | The DPoP proof algorithm: the generated key's algorithm, or one the `dpopKey` can sign (e.g. `PS256` for an RSA key). |
+| `privateKeyAlg` | the key's | The `private_key_jwt` algorithm; must fit `privateKey` (PEM or private JWK) and, when the provider lists them, be in `token_endpoint_auth_signing_alg_values_supported`. Without it: `RS256` for RSA, the curve's `ES*`, `EdDSA`, or the AKP key's `alg` (the first the provider lists). |
+| `encryptionKeys` | none | The private JWKs (a JWK Set or list; inline, a path, `file:` or `env:`) that decrypt encrypted ID Tokens and UserInfo ([Encryption algorithms](docs/algorithms.md#encryption-algorithms)). |
+| `allowCbcJwe` | `false` | Accept `A128CBC-HS256`, `A192CBC-HS384`, `A256CBC-HS512` content encryption (mirrors iya-sts `crypto.allowCbcJwe`). |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithms accepted, intersected with the provider's `id_token_signing_alg_values_supported`; creation fails when the intersection is empty. `none` is never accepted. A symmetric algorithm (HS256, HS384, HS512) is accepted only when named here, and the client secret must then be at least 32, 48 or 64 octets (RFC 7518 section 3.2). |
 | `idTokenSignedResponseAlg` | none | Pins one algorithm; the provider must advertise it. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt`, and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks each only when present. |
 | `acrValues` | none | `acr_values` (a string or a list) sent on every authorization request; `AuthorizeOptions.AcrValues` overrides it per request. When `acr_values` was sent, the code exchange's ID token must carry an `acr` that is one of them. The refresh path does not re-check `acr`. |
@@ -40,6 +44,10 @@ These defaults apply whether the configuration is read from a file (`RelyingPart
 | `maxIdTokenAgeSec` | 600 | The oldest `iat` accepted. |
 
 `redirectUri`, `postLogoutRedirectUri`, and a per-request `AuthorizeOptions.RedirectUri` must be https, or http on a loopback host (`localhost`, `127.0.0.1`, `[::1]`). `allowInsecure` does not relax this; it only lets the provider's own endpoints use http.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Embedded PEP
 

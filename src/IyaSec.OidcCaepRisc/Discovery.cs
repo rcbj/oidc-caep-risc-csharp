@@ -127,7 +127,7 @@ public static class Discovery
         {
             if (alg.Equals("none", StringComparison.OrdinalIgnoreCase)) throw new OidcError("config", "the ID token algorithm none is never accepted");
             var spec = JwsCrypto.Alg(alg);
-            if (spec == null || spec[2] == "eddsa") throw new OidcError("config", "this library cannot verify ID tokens signed with " + alg);
+            if (spec == null) throw new OidcError("config", "this library cannot verify ID tokens signed with " + alg);
         }
         if (!string.IsNullOrEmpty(pinned))
         {
