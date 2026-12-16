@@ -275,8 +275,8 @@ public static string ConfigDir(string path)
 
 public sealed class DemoApp
 {
-    const string CookieSession = "oidc_session";
-    const string CookieTxn = "oidc_txn";
+    const string CookieSession = "oidc_caep_risc_csharp_sid";
+    const string CookieTxn = "oidc_caep_risc_csharp_txn";
     readonly object gate = new();
     readonly Dictionary<string, Session> sessions = new();
     readonly byte[] secret;
