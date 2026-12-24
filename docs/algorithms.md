@@ -64,6 +64,10 @@ Both signers are `JwsSigningKey` (`JwsSigningKey.cs`, the same file in the four 
 - The library signs no request object: with PAR the authorization parameters are posted as a form and the browser gets only `client_id` and `request_uri`; without PAR they go in the query string. `client_secret_basic` and `client_secret_post` send the secret and sign nothing.
 - The embedded PEP (a `pep` section) signs its own RFC 7523 assertion and DPoP proofs in the optional `IyaSec.IyaPep` package, not here: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more, from `pep.assertionKey`, which must not be the `private_key_jwt` key, the DPoP key or `ssf.clientKey` ([docs/remote-pep.md](docs/remote-pep.md)).
 
+### Request size with post-quantum DPoP
+
+A request bound with DPoP carries the access token and the proof in its headers, and post-quantum signatures make both large: about 18,200 characters when both are signed with ML-DSA-87, and about 13,500 with ML-DSA-65. This library sends such a request whole. The API or proxy that receives it must accept at least 32 KB of request headers; many stop at 8 or 16 KB by default and answer 431 (`UserInfo` then throws an `OidcError` that names the status). Until yours accepts that much, `dpopAlg` can stay classical (`ES256`, the default).
+
 ## Encryption algorithms
 
 The library decrypts; it encrypts nothing. With `encryptionKeys` configured it accepts an encrypted (nested: signed, then encrypted) ID Token or UserInfo response (`application/jwt`) from the provider: `JweDecryptor` (`Jwe.cs`) opens the JWE with the client's private key, the plaintext must be a signed compact JWS, and that JWS is then validated exactly like an unencrypted one (signature by the allow-list above, `iss`, `aud`, `nonce`, `at_hash`, ...). An unsigned inner token is refused. Without `encryptionKeys` an encrypted token is refused (`the provider sent an encrypted token, and no encryptionKeys are configured`). Every decryption failure, whatever its cause (wrong key, bad tag, bad padding, bad header), is the same error, `the encrypted token could not be decrypted`.

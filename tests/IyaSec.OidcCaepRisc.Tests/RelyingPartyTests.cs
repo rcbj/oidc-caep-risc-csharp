@@ -115,6 +115,12 @@ public sealed class ProviderFixture : IDisposable
     void UserInfo(HttpListenerContext exchange, string text)
     {
         var header = exchange.Request.Headers["Authorization"] ?? "";
+        State.UserInfoRequests.Add((header, exchange.Request.Headers["DPoP"] ?? ""));
+        if (State.UserInfoStatus is { } refuse)
+        {
+            Json(exchange, refuse, new Dictionary<string, object?> { ["error"] = "refused" });
+            return;
+        }
         var dpop = header.StartsWith("DPoP ", StringComparison.Ordinal);
         var token = header.StartsWith("Bearer ", StringComparison.Ordinal) || dpop ? header[(header.IndexOf(' ') + 1)..].Trim() : "";
         // A DPoP-bound token must arrive as DPoP, with a proof by the bound key that carries ath.
@@ -330,7 +336,7 @@ public sealed class ProviderFixture : IDisposable
 
     Dictionary<string, object?> TokenFor(Dictionary<string, string> row)
     {
-        var access = Guid.NewGuid().ToString("N");
+        var access = Guid.NewGuid().ToString("N").PadRight(State.AccessTokenLength, 'x');
         var refresh = Guid.NewGuid().ToString("N");
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var payload = new Dictionary<string, object?>
@@ -491,6 +497,12 @@ public sealed class ProviderFixture : IDisposable
         public int UserInfoProofs;
         public readonly List<string> TokenProofs = new();
         public readonly List<string> ProofErrors = new();
+        // Pads access tokens with filler to this many characters, the size of a real post-quantum JWT.
+        public int AccessTokenLength;
+        // When set, UserInfo reads the request and answers this status, as a server that refuses it does.
+        public int? UserInfoStatus;
+        // The Authorization and DPoP headers of every UserInfo request, as they arrived.
+        public readonly List<(string Authorization, string Dpop)> UserInfoRequests = new();
         public readonly Dictionary<string, string> Bound = new();
         public Dictionary<string, string>? LastAuthorize;
         public Dictionary<string, string>? LastParameters;
@@ -502,6 +514,7 @@ public sealed class ProviderFixture : IDisposable
             RequirePar = false; DpopAlgs = null; IdAlgs = null; IdAlg = "RS256"; Typ = "JWT"; NoAtHash = false;
             Acr = null; Iat = null; ExpiresIn = 300; ForceTokenType = null; TokenNonce = null; ResourceNonce = null; Jkt = null;
             TokenCalls = 0; TokenChallenges = 0; ResourceChallenges = 0; ParProofs = 0; UserInfoProofs = 0;
+            AccessTokenLength = 0; UserInfoStatus = null; UserInfoRequests.Clear();
             TokenProofs.Clear(); ProofErrors.Clear(); LastAuthorize = null; LastParameters = null;
         }
     }
