@@ -28,8 +28,21 @@ public static class DpopProof
             return new Result("unreadable: " + err.Message, "", empty, null);
         }
         if (!Equals(header.GetValueOrDefault("typ"), "dpop+jwt")) return new Result("typ is not dpop+jwt", "", payload, null);
-        if (!Equals(header.GetValueOrDefault("alg"), "ES256")) return new Result("alg is not ES256", "", payload, null);
         var jwk = Jsons.Map(header.GetValueOrDefault("jwk"));
+        if (Equals(header.GetValueOrDefault("alg"), "ML-DSA-87"))
+        {
+            // The library's own verifier, which the interop vectors hold for ML-DSA. RFC 9964: an
+            // AKP key's thumbprint is over alg, kty and pub.
+            if (jwk == null || jwk.ContainsKey("priv")) return new Result("jwk is not a public key", "", payload, null);
+            var input = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
+            if (!SignatureAlgorithms.VerifyJws("ML-DSA-87", name => jwk.GetValueOrDefault(name) as string, input, Codec.B64UrlDecode(parts[2], "signature")))
+            {
+                return new Result("signature does not verify", "", payload, null);
+            }
+            var canonical = "{\"alg\":\"ML-DSA-87\",\"kty\":\"AKP\",\"pub\":\"" + jwk["pub"] + "\"}";
+            return Claims(payload, method, htu, accessToken, Codec.B64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))));
+        }
+        if (!Equals(header.GetValueOrDefault("alg"), "ES256")) return new Result("alg is not ES256", "", payload, null);
         if (jwk == null || !Equals(jwk.GetValueOrDefault("kty"), "EC") || !Equals(jwk.GetValueOrDefault("crv"), "P-256")) return new Result("jwk is not a P-256 key", "", payload, null);
         if (jwk.ContainsKey("d")) return new Result("jwk carries the private key", "", payload, null);
         var x = Convert.ToString(jwk["x"])!;
@@ -44,6 +57,12 @@ public static class DpopProof
         {
             return new Result("signature does not verify", "", payload, null);
         }
+        return Claims(payload, method, htu, accessToken, Thumbprint(x, y));
+    }
+
+    // The claims of a proof whose signature verified (jkt: its key's thumbprint).
+    static Result Claims(Dictionary<string, object?> payload, string method, string htu, string? accessToken, string jkt)
+    {
         if (payload.GetValueOrDefault("jti") is not string jti || jti.Length == 0) return new Result("no jti", "", payload, null);
         if (!Equals(payload.GetValueOrDefault("htm"), method)) return new Result("htm is " + payload.GetValueOrDefault("htm"), "", payload, null);
         if (!Equals(payload.GetValueOrDefault("htu"), htu)) return new Result("htu is " + payload.GetValueOrDefault("htu") + ", not " + htu, "", payload, null);
@@ -57,7 +76,7 @@ public static class DpopProof
         {
             return new Result("ath on a proof with no access token", "", payload, null);
         }
-        return new Result(null, Thumbprint(x, y), payload, payload.GetValueOrDefault("nonce") as string);
+        return new Result(null, jkt, payload, payload.GetValueOrDefault("nonce") as string);
     }
 
     public static string Thumbprint(string x, string y)
