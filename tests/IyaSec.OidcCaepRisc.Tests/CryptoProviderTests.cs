@@ -123,8 +123,8 @@ public class CryptoProviderTests
             var resigned = 0;
             for (var index = 0; index < 2; index++)
             {
-                var altered = NonCanonical(parts[index]);
-                if (altered == null) continue;
+                // A segment with no unused bits gets a padding character instead, which is not base64url either.
+                var altered = NonCanonical(parts[index]) ?? parts[index] + "=";
                 resigned++;
                 var copy = (string[])parts.Clone();
                 copy[index] = altered;
