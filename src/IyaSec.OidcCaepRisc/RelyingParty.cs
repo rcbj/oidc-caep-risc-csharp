@@ -578,8 +578,22 @@ public sealed class RelyingParty
     /// own that does not implement <see cref="ISessionTokenStore.RemoveMatching"/> removes nothing
     /// here (the receiver still removes the sessions it tracks). Returns the number removed.
     /// </summary>
-    public int RemoveSessionsOf(string? subject, string? providerSession, string? email) =>
-        store.RemoveMatching(subject, providerSession, email);
+    public int RemoveSessionsOf(string? subject, string? providerSession, string? email)
+    {
+        // This process's own record of those sign-ins (DecideSession's) goes
+        // too; another process drops its own when its receiver sees the event.
+        foreach (var entry in logins)
+        {
+            var login = entry.Value;
+            if ((!string.IsNullOrEmpty(subject) && login.Subject == subject) ||
+                (!string.IsNullOrEmpty(providerSession) && login.Sid == providerSession) ||
+                (!string.IsNullOrEmpty(email) && string.Equals(login.Email, email, StringComparison.OrdinalIgnoreCase)))
+            {
+                logins.TryRemove(entry.Key, out _);
+            }
+        }
+        return store.RemoveMatching(subject, providerSession, email);
+    }
 
     static TokenCacheOptions CacheOptionsOf(IReadOnlyDictionary<string, object?> config)
     {
@@ -626,9 +640,7 @@ public sealed class RelyingParty
     /// </summary>
     public Decision DecideSession(string sessionId, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
     {
-        // The session must still be in the token cache: one ended by sign-out,
-        // a Shared Signals event or its lifetime, in any process, is no session.
-        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var login) || Read(sessionId) == null)
+        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var login))
         {
             return Decision.Deny("no signed-in session");
         }

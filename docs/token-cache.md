@@ -57,7 +57,7 @@ An `ISessionTokenStore` of the application's own that is not a `ProtectedSession
 
 ## Hashed slot keys
 
-A store is never keyed by a raw session id, subject, provider session id or email: a session's slot is `base64url(HMAC-SHA-256(indexKey, sessionId))` (SHA-256 without a key provider), and the secondary indexes (by subject, by provider session, by email) are `idx.<kind>.` and the same hash of the kind and value. The index entries are themselves sealed and hold only slot keys. The relying party's own record of a sign-in for `DecideSession` is kept without its tokens, under the SHA-256 of the session id.
+A store is never keyed by a raw session id, subject, provider session id or email: a session's slot is `base64url(HMAC-SHA-256(indexKey, sessionId))` (SHA-256 without a key provider), and the secondary indexes (by subject, by provider session, by email) are `idx.<kind>.` and the same hash of the kind and value. The index entries are themselves sealed and hold only slot keys. The relying party's own record of a sign-in for `DecideSession` is kept without its tokens, under the SHA-256 of the session id; `RemoveSessionsOf` drops the matching records of this process.
 
 ## Removal on Shared Signals events
 

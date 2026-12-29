@@ -59,7 +59,7 @@ public class TokenCacheTests
     public void TheDefaultStoreEncryptsWithAMemoryKeyAndHashesItsSlots()
     {
         var backend = new Recording();
-        var store = new ProtectedSessionTokenStore(backend);
+        var store = new ProtectedSessionTokenStore(backend, new MemoryCacheKeyProvider());
         Assert.True(store.Encrypted);
         store.Set("session-raw-id", Tokens("alice", "sid-a", "alice@example.com"));
         Assert.NotEmpty(backend.Seen);
