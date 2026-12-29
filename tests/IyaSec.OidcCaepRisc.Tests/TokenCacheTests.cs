@@ -4,6 +4,9 @@
 using System.Security.Cryptography;
 using System.Text;
 using IyaSec.Oidc;
+#if IYA_PEP
+using IyaSec.IyaPep;
+#endif
 using Xunit;
 
 namespace IyaSec.OidcCaepRisc.Tests;
@@ -70,7 +73,8 @@ public class TokenCacheTests
             Assert.DoesNotContain("at-secret-value", entry.Value);
             Assert.DoesNotContain("rt-secret-value", entry.Value);
             Assert.DoesNotContain("alice", entry.Value);
-            Assert.StartsWith("{\"v\":1,\"kid\":\"mem-", entry.Value);
+            // A session under the memory key; an index under the key derived from the index key.
+            Assert.StartsWith(entry.Key.StartsWith("idx.") ? "{\"v\":1,\"kid\":\"idx\"" : "{\"v\":1,\"kid\":\"mem-", entry.Value);
         }
         Assert.Equal("at-secret-value", store.Get("session-raw-id")!.AccessToken);
         Assert.True(new MemorySessionTokenStore().Encrypted);
@@ -115,11 +119,66 @@ public class TokenCacheTests
         Assert.Equal("alice", rotated.Get("s1")!.Subject);
         rotated.Set("s2", Tokens("bob"));
         Assert.Equal("bob", rotated.Get("s2")!.Subject);
-        // A process that dropped k1 reads the old entry as no session, and deletes it.
+        // A process that dropped k1 reads the old entry as no session, and
+        // leaves it for the processes that still hold k1.
         var dropped = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k2"] = Key(2) }, index));
         Assert.Null(dropped.Get("s1"));
-        Assert.Null(first.Get("s1"));
+        Assert.Equal("alice", first.Get("s1")!.Subject);
         Assert.Equal("bob", dropped.Get("s2")!.Subject);
+    }
+
+    [Fact]
+    public void AnEntryUnderAKeyThisProcessLacksIsKeptForTheProcessThatHasIt()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var index = Key(9);
+        // A has rotated to k2; B has not been given k2 yet.
+        var a = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
+        var b = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
+        a.Set("s", Tokens("alice", "sid-a", "alice@example.com"));
+        var count = shared.Count;
+        Assert.Null(b.Get("s"));
+        Assert.Equal(count, shared.Count);
+        Assert.Equal("alice", a.Get("s")!.Subject);
+        // B cannot open the session, or the index entries A wrote under k2:
+        // it removes nothing, and the indexes are left for A.
+        Assert.Equal(0, b.RemoveMatching("alice", "sid-a", "alice@example.com"));
+        Assert.Equal(count, shared.Count);
+        Assert.Equal("alice", a.Get("s")!.Subject);
+        Assert.Equal(1, a.RemoveMatching("alice", null, null));
+        Assert.Null(a.Get("s"));
+        Assert.Equal(0, shared.Count);
+        // B writes under k1 and indexes under its own key; A's session
+        // written meanwhile under k2 into the same index entry: B cannot
+        // open that entry, so it does not overwrite it.
+        a.Set("t", Tokens("carol"));
+        b.Set("u", Tokens("carol"));
+        Assert.Equal(2, a.RemoveMatching("carol", null, null));
+        Assert.Null(a.Get("t"));
+        Assert.Null(a.Get("u"));
+    }
+
+    [Fact]
+    public void AKeyProviderThatThrowsLeavesTheEntryInPlace()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var good = new StaticCacheKeyProvider(Key(4));
+        var writer = new ProtectedSessionTokenStore(shared, good);
+        writer.Set("s", Tokens("alice", "sid-a"));
+        var count = shared.Count;
+        var failing = new DelegateCacheKeyProvider(good.Current, _ => throw new TimeoutException("the key service is down"), good.IndexKey);
+        var reader = new ProtectedSessionTokenStore(shared, failing);
+        Assert.Null(reader.Get("s"));
+        Assert.Equal(0, reader.RemoveMatching("alice", "sid-a", null));
+        Assert.Equal(count, shared.Count);
+        Assert.Equal("alice", writer.Get("s")!.Subject);
+        // A tag that does not authenticate under a key that is held is still deleted.
+        var slot = TokenCacheSlots.Session(good, "s");
+        var raw = shared.Get(slot)!;
+        var forged = raw.Replace("\"ct\":\"", "\"ct\":\"AAAA");
+        shared.Set(slot, forged);
+        Assert.Null(writer.Get("s"));
+        Assert.Null(shared.Get(slot));
     }
 
     [Fact]
@@ -202,13 +261,138 @@ public class TokenCacheTests
         Assert.False(store.CompareAndSet("s", held.Version + 5, Tokens("alice", access: "x")));
         Assert.True(store.CompareAndSet("s", held.Version, Tokens("alice", access: "new")));
         Assert.Equal("new", store.Get("s")!.AccessToken);
-        Assert.Equal(held.Version + 1, store.Get("s")!.Version);
+        var next = store.Get("s")!.Version;
+        Assert.NotEqual(held.Version, next);
         Assert.Equal(held.CreatedAt, store.Get("s")!.CreatedAt);
         Assert.False(store.CompareAndSet("s", held.Version, null));
-        Assert.True(store.CompareAndSet("s", held.Version + 1, null));
+        Assert.True(store.CompareAndSet("s", next, null));
         Assert.Null(store.Get("s"));
-        Assert.False(store.CompareAndSet("s", held.Version + 1, Tokens("alice")));
+        Assert.False(store.CompareAndSet("s", next, Tokens("alice")));
         Assert.Null(store.Get("s"));
+    }
+
+    [Fact]
+    public void ARefreshHoldingAVersionNeverOverwritesASignInAgainUnderTheSameId()
+    {
+        var store = new MemorySessionTokenStore();
+        store.Set("s", Tokens("alice", "sid-1"));
+        // A refresh reads the session...
+        var held = store.Get("s")!;
+        // ...it is revoked, and the person signs in again under the same id...
+        Assert.Equal(1, store.RemoveMatching("alice", null, null));
+        store.Set("s", Tokens("alice", "sid-2", access: "the-new-sign-in"));
+        // ...and the refresh's write-back of the revoked tokens fails.
+        Assert.False(store.CompareAndSet("s", held.Version, Tokens("alice", "sid-1", access: "the-revoked-one")));
+        Assert.Equal("the-new-sign-in", store.Get("s")!.AccessToken);
+        Assert.Equal("sid-2", store.Get("s")!.Sid);
+    }
+
+    /// <summary>A shared store that runs one action right before the next removal by compare-and-set.</summary>
+    sealed class BeforeRemoval : ITokenCacheStore
+    {
+        public readonly MemoryTokenCacheStore Inner = new();
+        public Action? Next;
+
+        public string? Get(string slot) => Inner.Get(slot);
+        public void Set(string slot, string entry) => Inner.Set(slot, entry);
+        public void Remove(string slot) => Inner.Remove(slot);
+
+        public bool CompareAndSet(string slot, string? expected, string? next)
+        {
+            if (next == null && expected != null && !slot.StartsWith("idx.", StringComparison.Ordinal))
+            {
+                var run = Interlocked.Exchange(ref Next, null);
+                run?.Invoke();
+            }
+            return Inner.CompareAndSet(slot, expected, next);
+        }
+
+        public bool AtomicCompareAndSet => true;
+    }
+
+    [Fact]
+    public void Concurrency_a_revocation_racing_a_write_back_still_removes_the_session()
+    {
+        var keys = new StaticCacheKeyProvider(Key(6));
+        var shared = new BeforeRemoval();
+        var revoker = new ProtectedSessionTokenStore(shared, keys);
+        var refresher = new ProtectedSessionTokenStore(shared, keys);
+        refresher.Set("s", Tokens("alice", "sid-a", "alice@example.com"));
+        var held = refresher.Get("s")!;
+        var wroteBack = false;
+        using var barrier = new Barrier(2);
+        // In exactly this order: the revocation takes the index and reads the
+        // session; the refresh writes its new tokens back; the revocation's
+        // compare-and-set then fails, and it must read again.
+        shared.Next = () =>
+        {
+            var writeBack = new Thread(() =>
+            {
+                barrier.SignalAndWait();
+                wroteBack = refresher.CompareAndSet("s", held.Version, Tokens("alice", "sid-a", "alice@example.com", access: "refreshed"));
+            });
+            writeBack.Start();
+            barrier.SignalAndWait();
+            Assert.True(writeBack.Join(TimeSpan.FromSeconds(10)));
+        };
+        Assert.Equal(1, revoker.RemoveMatching("alice", null, null));
+        Assert.True(wroteBack);
+        Assert.Null(revoker.Get("s"));
+        Assert.Null(refresher.Get("s"));
+        // Nothing is left indexed (and nothing alive unindexed).
+        Assert.Equal(0, shared.Inner.Count);
+    }
+
+    [Fact]
+    public void AnEventThatDoesNotEndSessionsTakesOnlyTheTokens()
+    {
+        var store = new MemorySessionTokenStore();
+        store.Set("s", Tokens("alice", "sid-a"));
+        store.Set("t", Tokens("bob"));
+        Assert.Equal(1, store.RemoveMatching("alice", null, null, endSessions: false));
+        var kept = store.Get("s")!;
+        Assert.Equal("", kept.AccessToken);
+        Assert.Null(kept.RefreshToken);
+        Assert.Equal("sid-a", kept.Sid);
+        Assert.Equal("at-secret-value", store.Get("t")!.AccessToken);
+        // Still indexed: a later ending event finds it.
+        Assert.Equal(1, store.RemoveMatching(null, "sid-a", null));
+        Assert.Null(store.Get("s"));
+    }
+
+    [Fact]
+    public void TheBoundDropsSessionsInInsertionOrderAndUnindexesThem()
+    {
+        var store = new MemorySessionTokenStore(3);
+        for (var i = 0; i < 5; i++) store.Set("s" + i, Tokens("p" + i));
+        Assert.Null(store.Get("s0"));
+        Assert.Null(store.Get("s1"));
+        Assert.NotNull(store.Get("s2"));
+        Assert.NotNull(store.Get("s4"));
+        // An update keeps an entry's place.
+        store.Set("s2", Tokens("p2", access: "again"));
+        store.Set("s5", Tokens("p5"));
+        Assert.Null(store.Get("s2"));
+        Assert.NotNull(store.Get("s3"));
+        // The dropped sessions left the indexes; the live ones are all still there.
+        Assert.Equal(0, store.RemoveMatching("p0", null, null));
+        for (var i = 3; i < 6; i++) Assert.Equal(1, store.RemoveMatching("p" + i, null, null));
+        var indexes = (ITokenCacheStore)typeof(ProtectedSessionTokenStore)
+            .GetField("indexes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(store)!;
+        Assert.Equal(0, Assert.IsType<MemoryTokenCacheStore>(indexes).Count);
+    }
+
+    [Fact]
+    public void ABoundedSharedMemoryStoreNeverDropsAnIndexEntry()
+    {
+        var shared = new MemoryTokenCacheStore(2);
+        var store = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider(Key(7)));
+        for (var i = 0; i < 50; i++) store.Set("s" + i, Tokens("alice", "sid-" + i));
+        Assert.NotNull(store.Get("s49"));
+        Assert.Null(store.Get("s0"));
+        Assert.Equal(2, store.RemoveMatching("alice", null, null));
+        Assert.Equal(0, shared.Count);
     }
 
     [Fact]
@@ -232,7 +416,7 @@ public class TokenCacheTests
             threads.ForEach(t => t.Start());
             threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
             Assert.Equal(1, wins);
-            Assert.Equal(version + 1, stores[0].Get("s")!.Version);
+            Assert.NotEqual(version, stores[0].Get("s")!.Version);
         }
     }
 
@@ -396,7 +580,7 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         var (one, two) = SharedPair();
         var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
             .WithRelyingParty(one)
-            .WithEndOn(Array.Empty<string>())
+            .WithEndOn(SignalsReceiver.TokenRemovingEvents)
             .WithPollIntervalMs(60_000)
             .WithLog(new Quiet())
             .Build();
@@ -446,6 +630,60 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         receiver.PollOnce();
         Assert.NotNull(two.SessionTokensFor("kept-1"));
     }
+
+    [Fact]
+    public void AnEventOutsideTheEndOnListTakesOnlyTheTokensAndEndsNoSession()
+    {
+        Reset();
+        var (one, two) = SharedPair();
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+            .WithRelyingParty(one)
+            .WithEndOn(Array.Empty<string>())
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        SignIn(two, "cc-user", "cc-1");
+        SignIn(two, "cc-other", "cc-2");
+        tx.Deliver(Events.Event["credentialChange"], Person(tx.Stub.BaseUrl, "cc-user"), null, tx.Signing);
+        receiver.PollOnce();
+        // The session is kept in every process; its tokens are gone.
+        var kept = two.SessionTokensFor("cc-1")!;
+        Assert.Equal("", kept.AccessToken);
+        Assert.Null(kept.RefreshToken);
+        Assert.NotNull(one.SessionTokensFor("cc-1"));
+        Assert.NotEqual("", two.SessionTokensFor("cc-2")!.AccessToken);
+#if IYA_PEP
+        // Decisions are unchanged: the session still reaches the PDP (here
+        // no PEP is configured, so Unavailable rather than "no session").
+        Assert.Equal(DecisionKind.Unavailable, two.DecideSession("cc-1", Access.Of("read", "order", "1")).Kind);
+#endif
+    }
+
+#if IYA_PEP
+    [Fact]
+    public void ASessionEndedThroughTheSharedStoreIsDeniedInEveryProcess()
+    {
+        Reset();
+        var (one, two) = SharedPair();
+        SignIn(one, "pep-user", "pep-1");
+        SignIn(one, "pep-other", "pep-2");
+        var access = Access.Of("read", "order", "1");
+        Assert.Equal(DecisionKind.Unavailable, one.DecideSession("pep-1", access).Kind);
+        // The other process ends it through the store: this one denies.
+        Assert.Equal(1, two.RemoveSessionsOf("pep-user", null, null));
+        var denied = one.DecideSession("pep-1", access);
+        Assert.Equal(DecisionKind.Deny, denied.Kind);
+        Assert.Equal("no signed-in session", denied.Why);
+        Assert.Equal(DecisionKind.Unavailable, one.DecideSession("pep-2", access).Kind);
+        // A refresh that finds the session gone forgets it too.
+        var held = one.SessionTokensFor("pep-2")!;
+        Assert.True(two.SessionStore.CompareAndSet("pep-2", held.Version, null));
+        Assert.Equal("session", Assert.Throws<OidcError>(() => one.SessionAccessToken("pep-2")).Code);
+        Assert.Equal("no signed-in session", one.DecideSession("pep-2", access).Why);
+    }
+#endif
 
     [Fact]
     public void Concurrency_a_refresh_never_resurrects_a_session_revoked_in_another_process()

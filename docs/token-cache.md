@@ -15,7 +15,7 @@
 | Hashed slot keys | **on**: HMAC-SHA-256 of the session id under the key provider's index key; SHA-256 for a store with no key provider | none |
 | Idle timeout | **on**, 24 hours | `tokenCache.idleTimeoutSec` (`0` turns it off) |
 | Absolute lifetime | **on**, 30 days | `tokenCache.absoluteLifetimeSec` (`0` turns it off) |
-| Bound of the in-memory store | 100 000 sessions, oldest dropped first at the insert | `tokenCache.maxSessions` |
+| Bound of the in-memory store | 100 000 sessions, the oldest added dropped first at the insert, in constant time; a dropped session leaves the indexes too, and the indexes themselves are never dropped | `tokenCache.maxSessions` |
 | Single-flight refresh and compare-and-set write-back | **on** in the built-in stores | none |
 | Redaction of tokens and keys in `ToString` | **on** | none |
 | Wiping of key and plaintext buffers | **on** | none |
@@ -30,7 +30,7 @@
 
 ## Encrypted entries
 
-Every entry is an envelope, `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: AES-256-GCM from .NET's `System.Security.Cryptography.AesGcm` (16-byte tag at the end of `ct`), a fresh 12-byte random nonce per write, both base64url. The additional authenticated data is the UTF-8 of `iya-token-cache/v1`, the store namespace (`oidc-session` or `oidc-index`), the hashed slot key and the key id, each preceded by its four-byte big-endian length, so an entry copied to another slot, namespace or key id does not open. An entry that does not decrypt or authenticate, names a key the provider no longer holds, or is a plaintext entry from before the upgrade is read as **no session** (the person signs in again) and deleted; it is never an error the application must handle.
+Every entry is an envelope, `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: AES-256-GCM from .NET's `System.Security.Cryptography.AesGcm` (16-byte tag at the end of `ct`), a fresh 12-byte random nonce per write, both base64url. The additional authenticated data is the UTF-8 of `iya-token-cache/v1`, the store namespace (`oidc-session` or `oidc-index`), the hashed slot key and the key id, each preceded by its four-byte big-endian length, so an entry copied to another slot, namespace or key id does not open. An entry that does not authenticate under a key the provider holds, or is a plaintext entry from before the upgrade, is read as **no session** (the person signs in again) and deleted. An entry that names a key this process does not hold, or whose key the provider failed to give (it threw), is read as no session **and left in place**: it may be another process's, written under a key this one has not been given yet, and a key service being down is no reason to sign anybody out. Neither is ever an error the application must handle.
 
 ## Key providers
 
@@ -39,6 +39,8 @@ Every entry is an envelope, `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: AES-
 * `MemoryCacheKeyProvider` is the default of the in-memory store. What it encrypted cannot be read by another process or after a restart, which is right for memory. `Dispose()` wipes it.
 * `StaticCacheKeyProvider(currentKid, keys, indexKey)` takes keys from the application's configuration. Rotate by adding a key and naming it current: entries are written with the current key and read by their own `kid`, so the old ones stay readable until they expire. Give `indexKey` explicitly to rotate without changing slot keys (without one it is derived from the current key, so a rotation signs every session in once again).
 * `DelegateCacheKeyProvider(current, byId, indexKey)` takes three callbacks, typically over a KMS client the application owns. The library depends on no KMS.
+
+**Rotate in two steps** when several processes share a store: first give every process the new key (as a key it reads), then make it current. A process asked to read an entry under a key it does not hold leaves the entry alone, so nothing is lost in between, but it cannot read that session either. The secondary indexes are sealed under a key derived from the index key, not under the current key, so every process keeps reading and updating them through a rotation.
 
 ## A store shared between processes
 
@@ -55,13 +57,15 @@ An `ISessionTokenStore` of the application's own that is not a `ProtectedSession
 
 **Upgrading changes slot keys**, so the sessions held in a persistent store sign in once again.
 
+**Release note: an application's own `ISessionTokenStore` is now keyed by a hash.** The relying party gives it `TokenCacheSlots.Sha256(sessionId)` instead of the session id, so a store that looks sessions up by id elsewhere (an admin page, a sign-out of its own) must hash the id the same way, or read through `rp.SessionTokensFor(sessionId)` and `rp.RemoveSession(sessionId)`. Its `SessionTokens.Version` is now a random number per write, not a counter.
+
 ## Hashed slot keys
 
-A store is never keyed by a raw session id, subject, provider session id or email: a session's slot is `base64url(HMAC-SHA-256(indexKey, sessionId))` (SHA-256 without a key provider), and the secondary indexes (by subject, by provider session, by email) are `idx.<kind>.` and the same hash of the kind and value. The index entries are themselves sealed and hold only slot keys. The relying party's own record of a sign-in for `DecideSession` is kept without its tokens, under the SHA-256 of the session id; `RemoveSessionsOf` drops the matching records of this process.
+A store is never keyed by a raw session id, subject, provider session id or email: a session's slot is `base64url(HMAC-SHA-256(indexKey, sessionId))` (SHA-256 without a key provider), and the secondary indexes (by subject, by provider session, by email) are `idx.<kind>.` and the same hash of the kind and value. The index entries are themselves sealed and hold only slot keys. A slot leaves an index only when its session goes (removal, expiry, the bound) or no longer matches; an index is never cut short to make room, so an event always finds every live session it names. The relying party's own record of a sign-in for `DecideSession` is kept without its tokens, under the SHA-256 of the session id; `RemoveSessionsOf` drops the matching records of this process.
 
 ## Removal on Shared Signals events
 
-A receiver built `WithRelyingParty(rp)` removes the cached tokens of the sessions an event names, through `rp.SessionStore`, so every process sharing that store sees it:
+A receiver built `WithRelyingParty(rp)` removes the cached tokens of the sessions an event names, through `rp.SessionStore`, so every process sharing that store sees it. **Whether the session itself ends is still the receiver's `WithEndOn` list, as before**: for an event in that list the cache entry is removed, and `rp.DecideSession` denies the session in every process sharing the store; for any other event in the table only the tokens are taken out of the entry (the next `SessionAccessToken` finds none and the person signs in again), and decisions are unchanged.
 
 | Event | What is removed |
 |---|---|
@@ -69,7 +73,9 @@ A receiver built `WithRelyingParty(rp)` removes the cached tokens of the session
 | CAEP `credential-change`, `token-claims-change` | every session of the subject (the next request signs in again) |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the subject (by `sub` and by email) |
 
-The receiver's other behaviour is unchanged: the sessions it tracks still end through `onEndSessions` for the events in `WithEndOn`. `SignalsReceiver.TokenRemovingEvents` is the list; `rp.RemoveSessionsOf(subject, sid, email)` does the same for an application. An application store that does not implement `ISessionTokenStore.RemoveMatching` removes nothing this way (the tracked sessions still end).
+The receiver's other behaviour is unchanged: the sessions it tracks still end through `onEndSessions` for the events in `WithEndOn`. `SignalsReceiver.TokenRemovingEvents` is the list; `rp.RemoveSessionsOf(subject, sid, email, endSessions)` does the same for an application (`endSessions` is `true` by default).
+
+A removal and a refresh racing in two processes cannot bring a session back: the removal compares-and-sets against the entry it read, and reads again when a refresh wrote in between; a refresh compares-and-sets against the version it read, and a version is a fresh random number at every write, so a session removed and signed in again under the same id is never overwritten by the refresh of the old one. An application store that does not implement `ISessionTokenStore.RemoveMatching` removes nothing this way (the tracked sessions still end).
 
 ## Lifetimes
 
@@ -85,4 +91,4 @@ One refresh per session at a time inside a process; concurrent callers wait for 
 
 ## Process hardening (opt-in)
 
-The library never changes the host process by itself. `TokenCacheHardening.DisableCoreDumps()` turns core dumps off (Linux `prctl(PR_SET_DUMPABLE, 0)` and `setrlimit(RLIMIT_CORE, 0)`; macOS `setrlimit`; nothing on Windows) and returns whether it could. `new MemoryCacheKeyProvider(lockMemory: true)` asks for the key pages to be locked in memory (`mlock`, best effort).
+The library never changes the host process by itself. `TokenCacheHardening.DisableCoreDumps()` turns core dumps off (Linux `prctl(PR_SET_DUMPABLE, 0)` and `setrlimit(RLIMIT_CORE, 0)`; macOS `setrlimit`; nothing on Windows) and returns whether it could. **It cannot be undone**: it lowers the hard `RLIMIT_CORE` limit to 0 as well, which an unprivileged process cannot raise again, and child processes inherit it. `new MemoryCacheKeyProvider(lockMemory: true)` asks for the key pages to be locked in memory (`mlock`, best effort).

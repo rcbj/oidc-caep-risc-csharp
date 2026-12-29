@@ -24,7 +24,10 @@ public sealed class RelyingParty
 #if IYA_PEP
     readonly Pep? pep;
 #endif
-    readonly ConcurrentDictionary<string, Login> logins = new();
+    // DecideSession's record of each sign-in, and whether the token cache held
+    // the session when it was remembered: one that did must still be there
+    // (any process sharing the store may have removed it).
+    readonly ConcurrentDictionary<string, (Login Login, bool Cached)> logins = new();
     readonly List<string> algorithms;
     // Published whole (never changed in place) and read once into a local.
     volatile List<Dictionary<string, object?>>? jwks;
@@ -437,7 +440,7 @@ public sealed class RelyingParty
         var kept = Held(login);
         kept.CreatedAt = DateTime.UtcNow;
         kept.LastUsedAt = kept.CreatedAt;
-        kept.Version = 1;
+        kept.Version = SessionTokens.NewVersion();
         lock (SessionGate(login.SessionId)) store.Set(Slot(login.SessionId), kept);
         RememberSession(login);
         return login;
@@ -452,7 +455,7 @@ public sealed class RelyingParty
     /// </summary>
     public string SessionAccessToken(string sessionId)
     {
-        var held = Read(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
+        var held = Read(sessionId) ?? throw Gone(sessionId, "there are no tokens for this session");
         if (Fresh(held)) return held.AccessToken;
         // Single flight per session: one caller refreshes, and the others wait
         // and then read what it stored. Without this, a provider that rotates
@@ -460,7 +463,7 @@ public sealed class RelyingParty
         // each of those would sign the person out.
         lock (SessionGate(sessionId))
         {
-            held = Read(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
+            held = Read(sessionId) ?? throw Gone(sessionId, "there are no tokens for this session");
             if (Fresh(held)) return held.AccessToken;
             if (!Text(held.RefreshToken))
             {
@@ -506,19 +509,26 @@ public sealed class RelyingParty
             next.Email ??= held.Email;
             next.CreatedAt = held.CreatedAt;
             next.LastUsedAt = DateTime.UtcNow;
-            next.Version = held.Version + 1;
+            next.Version = SessionTokens.NewVersion();
             // Compare-and-set against the version read: a session removed
             // while the refresh ran (sign-out, a Shared Signals event, another
             // process) stays removed, and a newer entry is not overwritten.
             if (!store.CompareAndSet(Slot(sessionId), held.Version, next))
             {
-                var now = Read(sessionId) ?? throw new OidcError("session", "the session ended while its tokens were refreshed");
+                var now = Read(sessionId) ?? throw Gone(sessionId, "the session ended while its tokens were refreshed");
                 if (Fresh(now)) return now.AccessToken;
                 throw new OidcError("session", "the session changed while its tokens were refreshed");
             }
             RememberSession(refreshed);
             return refreshed.AccessToken;
         }
+    }
+
+    // The session is gone from the store: DecideSession forgets it too.
+    OidcError Gone(string sessionId, string message)
+    {
+        ForgetLogin(sessionId);
+        return new OidcError("session", message);
     }
 
     /// <summary>
@@ -574,17 +584,23 @@ public sealed class RelyingParty
     /// <summary>
     /// Removes the cached tokens of every session of a subject (<c>sub</c>), of a provider session
     /// (<c>sid</c>), or of an email address, in every process sharing <see cref="SessionStore"/>.
-    /// The Shared Signals receiver calls it; an application may too. A store of the application's
-    /// own that does not implement <see cref="ISessionTokenStore.RemoveMatching"/> removes nothing
-    /// here (the receiver still removes the sessions it tracks). Returns the number removed.
+    /// With <paramref name="endSessions"/> (the default) the sessions end: their entries go, and
+    /// <see cref="DecideSession"/> denies them in every process sharing the store. Without it only
+    /// the tokens go: the session is kept, the next <see cref="SessionAccessToken"/> finds no
+    /// tokens, and decisions are unchanged. The Shared Signals receiver calls it, ending sessions
+    /// only for the events in its <c>WithEndOn</c> list; an application may too. A store of the
+    /// application's own that does not implement <see cref="ISessionTokenStore.RemoveMatching"/>
+    /// removes nothing here (the receiver still removes the sessions it tracks). Returns the
+    /// number found.
     /// </summary>
-    public int RemoveSessionsOf(string? subject, string? providerSession, string? email)
+    public int RemoveSessionsOf(string? subject, string? providerSession, string? email, bool endSessions = true)
     {
+        if (!endSessions) return store.RemoveMatching(subject, providerSession, email, false);
         // This process's own record of those sign-ins (DecideSession's) goes
-        // too; another process drops its own when its receiver sees the event.
+        // too; another process's denies once the store's entry is gone.
         foreach (var entry in logins)
         {
-            var login = entry.Value;
+            var login = entry.Value.Login;
             if ((!string.IsNullOrEmpty(subject) && login.Subject == subject) ||
                 (!string.IsNullOrEmpty(providerSession) && login.Sid == providerSession) ||
                 (!string.IsNullOrEmpty(email) && string.Equals(login.Email, email, StringComparison.OrdinalIgnoreCase)))
@@ -592,7 +608,7 @@ public sealed class RelyingParty
                 logins.TryRemove(entry.Key, out _);
             }
         }
-        return store.RemoveMatching(subject, providerSession, email);
+        return store.RemoveMatching(subject, providerSession, email, true);
     }
 
     static TokenCacheOptions CacheOptionsOf(IReadOnlyDictionary<string, object?> config)
@@ -636,15 +652,22 @@ public sealed class RelyingParty
 
     /// <summary>
     /// The decision for a remembered sign-in. A missing session is Deny (<c>no signed-in session</c>)
-    /// and the PDP is not asked, including when no PEP is configured.
+    /// and the PDP is not asked, including when no PEP is configured. A sign-in whose tokens the
+    /// cache held is missing too once <see cref="SessionStore"/> no longer holds a live entry for
+    /// it (removed by any process sharing the store, or past its lifetimes).
     /// </summary>
     public Decision DecideSession(string sessionId, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
     {
-        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var login))
+        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var remembered))
         {
             return Decision.Deny("no signed-in session");
         }
-        return Decide(login, access, userinfo);
+        if (remembered.Cached && Read(sessionId) == null)
+        {
+            ForgetLogin(sessionId);
+            return Decision.Deny("no signed-in session");
+        }
+        return Decide(remembered.Login, access, userinfo);
     }
 #endif
 
@@ -673,7 +696,7 @@ public sealed class RelyingParty
         {
             foreach (var oldest in logins.Keys.Take(logins.Count - cacheOptions.MaxSessions + 1).ToList()) logins.TryRemove(oldest, out _);
         }
-        logins[slot] = kept;
+        logins[slot] = (kept, Read(login.SessionId) != null);
     }
 
     void ForgetLogin(string sessionId) => logins.TryRemove(TokenCacheSlots.Sha256(sessionId), out _);

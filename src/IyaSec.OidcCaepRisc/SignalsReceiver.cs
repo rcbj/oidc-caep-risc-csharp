@@ -387,7 +387,7 @@ public sealed class SignalsReceiver
             {
                 try
                 {
-                    signal["cacheEntriesRemoved"] = RemoveCachedTokens(eventType, subject);
+                    signal["cacheEntriesRemoved"] = RemoveCachedTokens(eventType, subject, endOn.Contains(eventType));
                 }
                 catch (Exception err)
                 {
@@ -454,8 +454,9 @@ public sealed class SignalsReceiver
     /// CAEP <c>session-revoked</c>, <c>credential-change</c> and <c>token-claims-change</c> (the
     /// next request signs in again), and RISC <c>sessions-revoked</c>, <c>account-disabled</c>,
     /// <c>account-purged</c>, <c>credential-compromise</c> and <c>identifier-changed</c>. Only with
-    /// <see cref="Builder.WithRelyingParty"/>; whether the application's own sessions end is still
-    /// <see cref="Builder.WithEndOn"/>'s list.
+    /// <see cref="Builder.WithRelyingParty"/>. Whether the sessions end (their cache entries removed,
+    /// and <see cref="RelyingParty.DecideSession"/> denying them) is still <see cref="Builder.WithEndOn"/>'s
+    /// list; for an event not in it only the tokens go, and decisions are unchanged.
     /// </summary>
     public static readonly IReadOnlyList<string> TokenRemovingEvents = new[]
     {
@@ -469,16 +470,18 @@ public sealed class SignalsReceiver
     // A session-revoked that names the provider session removes that session
     // only; without one, and for every other event, every session of the
     // person (by subject, and by email when the event names one).
-    int RemoveCachedTokens(string eventType, Dictionary<string, object?> subject)
+    // The sessions end (in every process sharing the store) only for an event
+    // in the endOn list; for any other, only their tokens go.
+    int RemoveCachedTokens(string eventType, Dictionary<string, object?> subject, bool endSessions)
     {
         var person = subject.GetValueOrDefault("person") as string;
         var email = subject.GetValueOrDefault("email") as string;
         if (Events.Event["sessionRevoked"] == eventType && subject.GetValueOrDefault("idpSession") is string idp && idp.Length > 0)
         {
-            return party!.RemoveSessionsOf(null, idp, null);
+            return party!.RemoveSessionsOf(null, idp, null, endSessions);
         }
         if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return 0;
-        return party!.RemoveSessionsOf(person, null, email);
+        return party!.RemoveSessionsOf(person, null, email, endSessions);
     }
 
     List<string> SessionsFor(string eventType, Dictionary<string, object?> subject)
