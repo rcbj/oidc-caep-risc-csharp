@@ -6,7 +6,7 @@
 namespace IyaSec.Oidc;
 
 /// <summary>Who implements an algorithm: a maintained standard library, or this library's own code.</summary>
-public enum CryptoProvider
+internal enum CryptoProvider
 {
     /// <summary>The standard library the row names does the cryptography.</summary>
     Standard,
@@ -20,7 +20,7 @@ public enum CryptoProvider
 /// JWE alg or enc), its provider, what implements it, and, for an Iya row, what has to be
 /// released before it can move to a standard library.
 /// </summary>
-public sealed record AlgorithmRow(string Kind, string Id, CryptoProvider Provider, string Implementation, string? MovesWhen);
+internal sealed record AlgorithmRow(string Kind, string Id, CryptoProvider Provider, string Implementation, string? MovesWhen);
 
 /// <summary>
 /// The algorithm table: the ONE place a provider is chosen for every algorithm this library
@@ -31,7 +31,7 @@ public sealed record AlgorithmRow(string Kind, string Id, CryptoProvider Provide
 /// (<see cref="SignatureAlgorithms"/>, <see cref="JweDecryptor.Algorithms"/>); this table only
 /// says who does them.
 /// </summary>
-public static class AlgorithmTable
+internal static class AlgorithmTable
 {
     public const string Jws = "jws";
     public const string JweAlg = "jwe-alg";
