@@ -317,6 +317,10 @@ public sealed class SignalsReceiver
                 Handle(jti, Convert.ToString(entry.Value) ?? "");
                 lock (ack) ack.Add(jti);
             }
+            catch (NotHandledYet err)
+            {
+                log.Warn("ssf: SET " + jti + " not handled yet, left for the next poll: " + err.Message);
+            }
             catch (Exception err)
             {
                 log.Warn("ssf: SET " + jti + " refused: " + err.Message);
@@ -391,7 +395,10 @@ public sealed class SignalsReceiver
                 }
                 catch (Exception err)
                 {
-                    log.Warn("ssf: removing the cached tokens for " + eventType + " failed: " + err.Message);
+                    // Not handled: the SET is neither acknowledged nor refused,
+                    // so the transmitter delivers it again and the removal is
+                    // tried again. Removing is idempotent.
+                    throw new NotHandledYet("removing the cached tokens for " + eventType + " failed: " + err.Message, err);
                 }
             }
             if (payload.GetValueOrDefault("iat") is byte or short or int or long or float or double or decimal) signal["iat"] = payload["iat"];
@@ -467,6 +474,13 @@ public sealed class SignalsReceiver
 
     static bool RevokesTokens(string eventType) => TokenRemovingEvents.Contains(eventType);
 
+    // A SET that was valid and could not be acted on yet: neither acknowledged
+    // nor refused.
+    sealed class NotHandledYet : Exception
+    {
+        public NotHandledYet(string message, Exception inner) : base(message, inner) { }
+    }
+
     // A session-revoked that names the provider session removes that session
     // only; without one, and for every other event, every session of the
     // person (by subject, and by email when the event names one).
@@ -487,13 +501,14 @@ public sealed class SignalsReceiver
     List<string> SessionsFor(string eventType, Dictionary<string, object?> subject)
     {
         if (Events.Event["verification"] == eventType || Events.Event["streamUpdated"] == eventType) return new List<string>();
-        if (subject.GetValueOrDefault("idpSession") is string idp)
-        {
-            var found = index.ByIdpSession(idp);
-            if (found.Count > 0 || Events.Event["sessionRevoked"] == eventType) return found;
-        }
+        // Only a session-revoked narrows to the session the subject names; an
+        // account-wide event ends every session of the person, even when its
+        // subject also names one session.
+        var idp = subject.GetValueOrDefault("idpSession") as string;
+        if (!string.IsNullOrEmpty(idp) && Events.Event["sessionRevoked"] == eventType) return index.ByIdpSession(idp);
         if (subject.GetValueOrDefault("person") is string person) return index.ByPerson(person);
         if (subject.GetValueOrDefault("email") is string email) return index.ByEmail(email);
+        if (!string.IsNullOrEmpty(idp)) return index.ByIdpSession(idp);
         return new List<string>();
     }
 

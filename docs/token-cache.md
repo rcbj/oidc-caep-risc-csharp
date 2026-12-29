@@ -15,7 +15,8 @@
 | Hashed slot keys | **on**: HMAC-SHA-256 of the session id under the key provider's index key; SHA-256 for a store with no key provider | none |
 | Idle timeout | **on**, 24 hours | `tokenCache.idleTimeoutSec` (`0` turns it off) |
 | Absolute lifetime | **on**, 30 days | `tokenCache.absoluteLifetimeSec` (`0` turns it off) |
-| Bound of the in-memory store | 100 000 sessions, the oldest added dropped first at the insert, in constant time; a dropped session leaves the indexes too, and the indexes themselves are never dropped | `tokenCache.maxSessions` |
+| Bound of the in-memory store | 100 000 sessions; at the insert an expired session is dropped first, otherwise the oldest added; a dropped session leaves the indexes too, and the indexes themselves are never dropped | `tokenCache.maxSessions` |
+| Sessions per subject | at most 256 per subject (and per provider session or email address); a new sign-in beyond that ends the subject's oldest session | `tokenCache.maxSessionsPerSubject` (`0` for no cap) |
 | Single-flight refresh and compare-and-set write-back | **on** in the built-in stores | none |
 | Redaction of tokens and keys in `ToString` | **on** | none |
 | Wiping of key and plaintext buffers | **on** | none |
@@ -25,7 +26,7 @@
 | DPoP | unchanged: `auto` (used when the provider advertises it), as before | `dpop`: `auto`, `always`, `never` |
 
 ```json
-{ "tokenCache": { "idleTimeoutSec": 86400, "absoluteLifetimeSec": 2592000, "maxSessions": 100000 } }
+{ "tokenCache": { "idleTimeoutSec": 86400, "absoluteLifetimeSec": 2592000, "maxSessions": 100000, "maxSessionsPerSubject": 256 } }
 ```
 
 ## Encrypted entries
@@ -37,7 +38,8 @@ Every entry is an envelope, `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: AES-
 `ICacheKeyProvider` has `Current()` (the key id and 32-byte key new entries are written with), `ById(kid)` (the key an entry was written with) and `IndexKey()` (the stable HMAC key of the slot keys).
 
 * `MemoryCacheKeyProvider` is the default of the in-memory store. What it encrypted cannot be read by another process or after a restart, which is right for memory. `Dispose()` wipes it.
-* `StaticCacheKeyProvider(currentKid, keys, indexKey)` takes keys from the application's configuration. Rotate by adding a key and naming it current: entries are written with the current key and read by their own `kid`, so the old ones stay readable until they expire. Give `indexKey` explicitly to rotate without changing slot keys (without one it is derived from the current key, so a rotation signs every session in once again).
+* `StaticCacheKeyProvider(currentKid, keys, indexKey)` takes keys from the application's configuration. Rotate by adding a key and naming it current: entries are written with the current key and read by their own `kid`, so the old ones stay readable until they expire. **With more than one key, `indexKey` is required** and must be the same in every process: derived from whichever key is current, it would differ between the processes that have switched and those that have not, and a revocation in one half would miss the sessions of the other. With a single key it may be left out (it is derived from that key).
+* **Rotating the index key itself renames every slot**: the sessions and index entries under the old one are orphaned (no one finds them; a store-side time to live, below, removes them), and everyone signs in again. The index seal key follows the provider's index key as soon as it changes.
 * `DelegateCacheKeyProvider(current, byId, indexKey)` takes three callbacks, typically over a KMS client the application owns. The library depends on no KMS.
 
 **Rotate in two steps** when several processes share a store: first give every process the new key (as a key it reads), then make it current. A process asked to read an entry under a key it does not hold leaves the entry alone, so nothing is lost in between, but it cannot read that session either. The secondary indexes are sealed under a key derived from the index key, not under the current key, so every process keeps reading and updating them through a rotation.
@@ -52,6 +54,8 @@ rp.SessionStore = new ProtectedSessionTokenStore(new MyRedisTokenCacheStore(redi
 ```
 
 Without a key provider the entries stay unencrypted JSON (one warning names this option). The library depends on no store client. The default `CompareAndSet` of `ITokenCacheStore` is a get-check-set, which is **not atomic**; override it (and `AtomicCompareAndSet`) when the store can do better.
+
+**Give a shared store a store-side time to live.** Lifetimes are checked at every read, but an entry nobody reads again is never read; implement `Set(slot, entry, expiresAt)` and `CompareAndSet(slot, expected, next, expiresAt)` (Redis `PX`, an expiry column the database sweeps), which the protected store calls with each session's idle or absolute expiry, whichever is sooner. The defaults ignore the time. The library's memory store uses it to drop expired entries first at its bound.
 
 An `ISessionTokenStore` of the application's own that is not a `ProtectedSessionTokenStore` still works as before, unencrypted, with one warning, except that the relying party now keys it by `TokenCacheSlots.Sha256(sessionId)` instead of the raw session id, checks its lifetimes at read, and compares-and-sets with the interface's default get-check-set. Read through `rp.SessionTokensFor(sessionId)`, which works whatever the store.
 
@@ -75,7 +79,9 @@ A receiver built `WithRelyingParty(rp)` removes the cached tokens of the session
 
 The receiver's other behaviour is unchanged: the sessions it tracks still end through `onEndSessions` for the events in `WithEndOn`. `SignalsReceiver.TokenRemovingEvents` is the list; `rp.RemoveSessionsOf(subject, sid, email, endSessions)` does the same for an application (`endSessions` is `true` by default).
 
-A removal and a refresh racing in two processes cannot bring a session back: the removal compares-and-sets against the entry it read, and reads again when a refresh wrote in between; a refresh compares-and-sets against the version it read, and a version is a fresh random number at every write, so a session removed and signed in again under the same id is never overwritten by the refresh of the old one. An application store that does not implement `ISessionTokenStore.RemoveMatching` removes nothing this way (the tracked sessions still end).
+**A removal is all or nothing per session, and a failure is retried.** The indexes are read, not emptied: each session is removed first, and only then taken out of the lists it was found in. A session listed under what the event names that this process cannot open (a key it has not been given yet during a rotation) is removed unopened, so an event is never acknowledged while the session survives in another process. When a session cannot be removed, the event is neither acknowledged nor refused: the transmitter delivers it again, and the removal is tried again. A session is listed before it is written, and a write whose listing cannot be made fails (it is never in the store unfindable).
+
+A removal and a refresh racing in two processes cannot bring a session back: the removal compares-and-sets against the entry it read, and reads again when a refresh wrote in between; a refresh compares-and-sets against the version it read, and a version is a fresh random number at every write (53 bits, so it survives a store that reads JSON numbers as doubles), so a session removed and signed in again under the same id is never overwritten by the refresh of the old one. An application store that does not implement `ISessionTokenStore.RemoveMatching` removes nothing this way (the tracked sessions still end).
 
 ## Lifetimes
 

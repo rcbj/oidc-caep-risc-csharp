@@ -256,6 +256,9 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
     [Fact]
     public void PollsAndEndsOnlyTheNamedSession()
     {
+        // The stub is shared by the class: only the acknowledgements from here on count.
+        int before;
+        lock (fx.Stub) before = fx.Stub.Acked.Count;
         var ended = new List<List<string>>();
         var seen = new List<Dictionary<string, object?>>();
         var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => ended.Add(ids.ToList()))
@@ -282,7 +285,8 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
         Assert.Equal(Events.Event["credentialChange"], seen[1]["type"]);
         Assert.Equal(false, seen[1]["ended"]);
         receiver.PollOnce();
-        var acked = fx.Stub.Acked.ToList();
+        List<string> acked;
+        lock (fx.Stub) acked = fx.Stub.Acked.Skip(before).ToList();
         var expected = new List<string> { revoked };
         foreach (var item in acked) if (item != revoked) expected.Add(item);
         Assert.Equal(expected, acked);
@@ -294,6 +298,36 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
         receiver.Verify("abc");
         Assert.Equal("abc", fx.Stub.VerifyState);
         Assert.Equal(204, fx.Stub.VerifyStatus);
+        receiver.Stop();
+    }
+
+    [Fact]
+    public void AnAccountWideEventWithASessionInItsSubjectEndsEverySessionOfThePerson()
+    {
+        var ended = new List<string>();
+        var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => { lock (ended) ended.AddRange(ids); })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(Session("L-d1", "dora", "IDP-D1"));
+        receiver.Track(Session("L-d2", "dora", "IDP-D2"));
+        receiver.Track(Session("L-e1", "eve", "IDP-E1"));
+        // session-revoked narrows to the session it names...
+        fx.Deliver(Events.Event["sessionRevoked"], Complex("dora", "IDP-D1"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1" }, ended);
+        // Acknowledged, so it is not delivered again.
+        receiver.PollOnce();
+        receiver.Track(Session("L-d1", "dora", "IDP-D1"));
+        ended.Clear();
+        // ...an account-wide event does not, though its subject names one session.
+        fx.Deliver(Events.Event["accountDisabled"], Complex("dora", "IDP-D1"), null, fx.Signing);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1", "L-d2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
         receiver.Stop();
     }
 

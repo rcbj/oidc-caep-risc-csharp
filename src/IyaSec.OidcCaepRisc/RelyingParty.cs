@@ -27,7 +27,12 @@ public sealed class RelyingParty
     // DecideSession's record of each sign-in, and whether the token cache held
     // the session when it was remembered: one that did must still be there
     // (any process sharing the store may have removed it).
-    readonly ConcurrentDictionary<string, (Login Login, bool Cached)> logins = new();
+    readonly ConcurrentDictionary<string, (Login Login, bool Cached, long Stamp)> logins = new();
+    // The order the records were remembered in (a re-remembered one gets a
+    // new stamp and leaves a stale item, skipped): the bound drops the oldest,
+    // which is also the first to pass the absolute lifetime, in constant time.
+    readonly ConcurrentQueue<(string Slot, long Stamp)> remembered = new();
+    long rememberStamp;
     readonly List<string> algorithms;
     // Published whole (never changed in place) and read once into a local.
     volatile List<Dictionary<string, object?>>? jwks;
@@ -442,7 +447,7 @@ public sealed class RelyingParty
         kept.LastUsedAt = kept.CreatedAt;
         kept.Version = SessionTokens.NewVersion();
         lock (SessionGate(login.SessionId)) store.Set(Slot(login.SessionId), kept);
-        RememberSession(login);
+        Remember(login, true);
         return login;
     }
 
@@ -519,7 +524,7 @@ public sealed class RelyingParty
                 if (Fresh(now)) return now.AccessToken;
                 throw new OidcError("session", "the session changed while its tokens were refreshed");
             }
-            RememberSession(refreshed);
+            Remember(refreshed, true);
             return refreshed.AccessToken;
         }
     }
@@ -619,6 +624,7 @@ public sealed class RelyingParty
         if (section.GetValueOrDefault("idleTimeoutSec") is { } idle) options.IdleTimeout = TimeSpan.FromSeconds(Config.AsDouble(idle));
         if (section.GetValueOrDefault("absoluteLifetimeSec") is { } absolute) options.AbsoluteLifetime = TimeSpan.FromSeconds(Config.AsDouble(absolute));
         if (section.GetValueOrDefault("maxSessions") is { } most) options.MaxSessions = (int)Config.AsDouble(most);
+        if (section.GetValueOrDefault("maxSessionsPerSubject") is { } perSubject) options.MaxSessionsPerSubject = (int)Config.AsDouble(perSubject);
         return options;
     }
 
@@ -658,21 +664,29 @@ public sealed class RelyingParty
     /// </summary>
     public Decision DecideSession(string sessionId, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
     {
-        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var remembered))
+        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var held))
         {
             return Decision.Deny("no signed-in session");
         }
-        if (remembered.Cached && Read(sessionId) == null)
+        if (held.Cached && Read(sessionId) == null)
         {
             ForgetLogin(sessionId);
             return Decision.Deny("no signed-in session");
         }
-        return Decide(remembered.Login, access, userinfo);
+        return Decide(held.Login, access, userinfo);
     }
 #endif
 
     /// <summary>Keeps a sign-in so <see cref="DecideSession"/> can find it. The session id is <see cref="Login.SessionId"/>.</summary>
     public void RememberSession(Login login)
+    {
+        if (string.IsNullOrEmpty(login.SessionId)) return;
+        Remember(login, Read(login.SessionId) != null);
+    }
+
+    // cached: the token cache holds this session (Complete and a refresh
+    // stored it), so DecideSession requires it to still be there.
+    void Remember(Login login, bool cached)
     {
         if (string.IsNullOrEmpty(login.SessionId)) return;
         // Kept without its tokens (the token cache holds those, encrypted),
@@ -692,11 +706,27 @@ public sealed class RelyingParty
             SessionId = login.SessionId,
         };
         var slot = TokenCacheSlots.Sha256(login.SessionId);
-        if (!logins.ContainsKey(slot) && logins.Count >= cacheOptions.MaxSessions)
+        var stamp = Interlocked.Increment(ref rememberStamp);
+        logins[slot] = (kept, cached, stamp);
+        remembered.Enqueue((slot, stamp));
+        while (logins.Count > cacheOptions.MaxSessions && remembered.TryDequeue(out var oldest))
         {
-            foreach (var oldest in logins.Keys.Take(logins.Count - cacheOptions.MaxSessions + 1).ToList()) logins.TryRemove(oldest, out _);
+            if (logins.TryGetValue(oldest.Slot, out var held) && held.Stamp == oldest.Stamp)
+            {
+                logins.TryRemove(new KeyValuePair<string, (Login, bool, long)>(oldest.Slot, held));
+            }
         }
-        logins[slot] = (kept, Read(login.SessionId) != null);
+        if (remembered.Count > 2 * logins.Count + 1024)
+        {
+            lock (remembered)
+            {
+                var count = remembered.Count;
+                for (var i = 0; i < count && remembered.TryDequeue(out var item); i++)
+                {
+                    if (logins.TryGetValue(item.Slot, out var held) && held.Stamp == item.Stamp) remembered.Enqueue(item);
+                }
+            }
+        }
     }
 
     void ForgetLogin(string sessionId) => logins.TryRemove(TokenCacheSlots.Sha256(sessionId), out _);

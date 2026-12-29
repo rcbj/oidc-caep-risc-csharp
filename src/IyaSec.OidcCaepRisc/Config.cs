@@ -254,7 +254,7 @@ public static class Config
     /// <summary>
     /// The <c>tokenCache</c> section with its defaults: <c>idleTimeoutSec</c> 86400 (24 hours),
     /// <c>absoluteLifetimeSec</c> 2592000 (30 days), each <c>0</c> for off, and
-    /// <c>maxSessions</c> 100000.
+    /// <c>maxSessions</c> 100000, and <c>maxSessionsPerSubject</c> 256 (<c>0</c> for no cap).
     /// </summary>
     static Dictionary<string, object?> TokenCacheSection(object? value)
     {
@@ -269,6 +269,12 @@ public static class Config
             throw new OidcError("config", "tokenCache.maxSessions must be a positive number");
         }
         output["maxSessions"] = most ?? 100_000L;
+        var perSubject = section.GetValueOrDefault("maxSessionsPerSubject");
+        if (perSubject != null && (perSubject is not (byte or short or int or long or float or double or decimal) || AsDouble(perSubject) < 0))
+        {
+            throw new OidcError("config", "tokenCache.maxSessionsPerSubject must be 0 or a positive number");
+        }
+        output["maxSessionsPerSubject"] = perSubject ?? 256L;
         return output;
     }
 

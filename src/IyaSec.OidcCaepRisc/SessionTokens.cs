@@ -47,14 +47,17 @@ public sealed class SessionTokens
     /// <summary>A copy.</summary>
     public SessionTokens Copy() => (SessionTokens)MemberwiseClone();
 
-    /// <summary>A new random version: 63 bits, never 0.</summary>
+    /// <summary>
+    /// A new random version: 53 bits (exact in a JSON number read as a double, as a store in
+    /// another language may), never 0.
+    /// </summary>
     public static long NewVersion()
     {
         Span<byte> bytes = stackalloc byte[8];
         while (true)
         {
             RandomNumberGenerator.Fill(bytes);
-            var version = BitConverter.ToInt64(bytes) & long.MaxValue;
+            var version = BitConverter.ToInt64(bytes) & ((1L << 53) - 1);
             if (version != 0) return version;
         }
     }
@@ -287,7 +290,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             // Written back by compare-and-set against what was read, so a
             // touch never overwrites a refresh or brings back a removal.
             tokens.LastUsedAt = now;
-            backend.CompareAndSet(slot, raw, Encode(slot, tokens));
+            backend.CompareAndSet(slot, raw, Encode(slot, tokens), Expiry(tokens));
         }
         return tokens;
     }
@@ -298,18 +301,22 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         var slot = TokenCacheSlots.Session(keys, sessionId);
         var stored = Stamp(tokens, null);
         var encoded = Encode(slot, stored);
+        // Listed first, written second: a session is never in the store
+        // without being findable by an event. A listing whose write then fails
+        // is a stale one, which a removal skips.
+        Index(slot, stored);
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
             var raw = backend.Get(slot);
-            if (!backend.CompareAndSet(slot, raw, encoded)) continue;
+            if (!backend.CompareAndSet(slot, raw, encoded, Expiry(stored))) continue;
             // What it replaced leaves the indexes it no longer belongs to.
             if (raw != null && Decode(slot, raw, out var previous) == TokenCacheOpen.Opened && previous != null) UnindexChanged(slot, previous, stored);
-            Index(slot, stored);
             return;
         }
-        backend.Set(slot, encoded);
-        Index(slot, stored);
+        throw new InvalidOperationException("token cache: the session could not be written (too many concurrent writes)");
     }
+
+    DateTime? Expiry(SessionTokens tokens) => options.ExpiresAt(tokens.CreatedAt, tokens.LastUsedAt);
 
     /// <inheritdoc />
     public void Remove(string sessionId)
@@ -336,96 +343,96 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
                 return true;
             }
             var stored = Stamp(next, current);
+            // Listed before it is written, as in Set.
+            Index(slot, stored);
             // A raw entry that changed under the same version is a touch
             // (lastUsedAt): try again against it.
-            if (!backend.CompareAndSet(slot, raw, Encode(slot, stored))) continue;
+            if (!backend.CompareAndSet(slot, raw, Encode(slot, stored), Expiry(stored))) continue;
             UnindexChanged(slot, current, stored);
-            Index(slot, stored);
             return true;
         }
         return false;
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// The indexes are read, not emptied: each session is removed first, and only then taken out
+    /// of the lists it was found in, so a failure part-way leaves every session still findable.
+    /// When a session cannot be removed (the store keeps changing under it, or an index cannot be
+    /// read) this throws, and the caller should treat the event as not handled.
+    /// </remarks>
     public int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions = true)
     {
-        // Each slot taken out of an index remembers the indexes it came from,
-        // so whatever is kept (a session that no longer matches, one this
-        // process cannot read) goes back into them.
         var slots = new Dictionary<string, List<(string Kind, string Value)>>(StringComparer.Ordinal);
-        void Take(string kind, string value)
+        void Listed(string kind, string value)
         {
-            foreach (var slot in TakeIndex(kind, value))
+            foreach (var slot in ReadListed(kind, value))
             {
                 if (!slots.TryGetValue(slot, out var from)) slots[slot] = from = new List<(string, string)>();
                 from.Add((kind, value));
             }
         }
-        if (!string.IsNullOrEmpty(subject)) Take("sub", subject);
-        if (!string.IsNullOrEmpty(providerSession)) Take("sid", providerSession);
-        if (!string.IsNullOrEmpty(email)) Take("email", email.ToLowerInvariant());
+        if (!string.IsNullOrEmpty(subject)) Listed("sub", subject);
+        if (!string.IsNullOrEmpty(providerSession)) Listed("sid", providerSession);
+        if (!string.IsNullOrEmpty(email)) Listed("email", email.ToLowerInvariant());
         var found = 0;
         foreach (var (slot, from) in slots)
         {
-            var settled = false;
-            for (var attempt = 0; attempt < Attempts && !settled; attempt++)
-            {
-                var raw = backend.Get(slot);
-                if (raw == null)
-                {
-                    settled = true;
-                    break;
-                }
-                var opened = Decode(slot, raw, out var tokens);
-                if (opened == TokenCacheOpen.NoKey)
-                {
-                    // Another process's entry (a key this one lacks): it stays,
-                    // and so does its place in the indexes, for that process's
-                    // receiver to find.
-                    foreach (var (kind, value) in from) AddToIndex(kind, value, slot);
-                    settled = true;
-                    break;
-                }
-                if (tokens == null)
-                {
-                    // Not authentic: it goes, matching or not.
-                    if (backend.CompareAndSet(slot, raw, null)) settled = true;
-                    continue;
-                }
-                if (!Matches(tokens, subject, providerSession, email))
-                {
-                    // An index entry out of date (the slot now holds another
-                    // sign-in): nothing is removed, and its own indexes hold.
-                    Index(slot, tokens);
-                    settled = true;
-                    break;
-                }
-                if (endSessions)
-                {
-                    // A write-back or a touch between the read and here makes
-                    // this fail: read again, check again, and try again, so a
-                    // revocation is never lost to a refresh.
-                    if (!backend.CompareAndSet(slot, raw, null)) continue;
-                    Unindex(slot, tokens);
-                }
-                else
-                {
-                    var stripped = Stamp(Stripped(tokens), tokens);
-                    if (!backend.CompareAndSet(slot, raw, Encode(slot, stripped))) continue;
-                    Index(slot, stripped);
-                }
-                found += 1;
-                settled = true;
-            }
-            if (!settled)
-            {
-                // Out of attempts: the slot goes back into its indexes, so the
-                // next event still finds it. It is never left alive and
-                // unindexed.
-                foreach (var (kind, value) in from) AddToIndex(kind, value, slot);
-            }
+            var outcome = RemoveListed(slot, subject, providerSession, email, endSessions);
+            if (outcome == Listing.Ended || outcome == Listing.Stripped) found += 1;
+            if (outcome == Listing.Stripped) continue;
+            // Gone (ended, stale or never written): out of the lists it was
+            // found in. A failure here leaves a stale listing, which is harmless.
+            foreach (var (kind, value) in from) TryUpdateIndex(kind, value, list => list.Remove(slot));
         }
         return found;
+    }
+
+    enum Listing
+    {
+        // The slot is empty, or holds a session that no longer matches.
+        Stale,
+        Ended,
+        Stripped,
+    }
+
+    Listing RemoveListed(string slot, string? subject, string? providerSession, string? email, bool endSessions)
+    {
+        for (var attempt = 0; attempt < Attempts; attempt++)
+        {
+            var raw = backend.Get(slot);
+            if (raw == null) return Listing.Stale;
+            var opened = Decode(slot, raw, out var tokens);
+            if (opened != TokenCacheOpen.Opened || tokens == null)
+            {
+                // Not readable here (a key this process lacks, or not
+                // authentic): the slot was listed under what the event names,
+                // in an index that authenticated, so it goes unopened. A
+                // revocation during a key rotation is never acknowledged
+                // while the session survives in another process.
+                if (!backend.CompareAndSet(slot, raw, null)) continue;
+                return Listing.Ended;
+            }
+            if (!Matches(tokens, subject, providerSession, email))
+            {
+                // The slot now holds another sign-in: nothing to remove here,
+                // and its own listings hold.
+                return Listing.Stale;
+            }
+            if (endSessions)
+            {
+                // A write-back or a touch between the read and here makes
+                // this fail: read again, check again, and try again, so a
+                // revocation is never lost to a refresh.
+                if (!backend.CompareAndSet(slot, raw, null)) continue;
+                Unindex(slot, tokens);
+                return Listing.Ended;
+            }
+            var stripped = Stamp(Stripped(tokens), tokens);
+            if (!backend.CompareAndSet(slot, raw, Encode(slot, stripped), Expiry(stripped))) continue;
+            return Listing.Stripped;
+        }
+        throw new InvalidOperationException("token cache: a session named by the event could not be removed (too many concurrent writes)");
     }
 
     // The session kept, its tokens gone: the next request for a token finds
@@ -502,9 +509,9 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
 
     void Index(string slot, SessionTokens tokens)
     {
-        if (!string.IsNullOrEmpty(tokens.Subject)) AddToIndex("sub", tokens.Subject, slot);
-        if (!string.IsNullOrEmpty(tokens.Sid)) AddToIndex("sid", tokens.Sid, slot);
-        if (!string.IsNullOrEmpty(tokens.Email)) AddToIndex("email", tokens.Email.ToLowerInvariant(), slot);
+        if (!string.IsNullOrEmpty(tokens.Subject)) List("sub", tokens.Subject, slot);
+        if (!string.IsNullOrEmpty(tokens.Sid)) List("sid", tokens.Sid, slot);
+        if (!string.IsNullOrEmpty(tokens.Email)) List("email", tokens.Email.ToLowerInvariant(), slot);
     }
 
     void Unindex(string slot, SessionTokens tokens)
@@ -521,33 +528,63 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         if (!string.IsNullOrEmpty(before.Email) && !string.Equals(before.Email, after.Email, StringComparison.OrdinalIgnoreCase)) RemoveFromIndex("email", before.Email.ToLowerInvariant(), slot);
     }
 
-    // No cap on a list: a slot leaves it only when its session goes (removal,
-    // expiry, eviction) or no longer matches, never to make room.
-    void AddToIndex(string kind, string value, string slot) => UpdateIndex(kind, value, list =>
+    // Adds a slot to a list, and ends the oldest sessions of a list that
+    // grows past MaxSessionsPerSubject, so a list (and the cost of a sign-in)
+    // stays bounded. A slot leaves a list otherwise only when its session goes
+    // or no longer matches. Throws when the list cannot be written.
+    void List(string kind, string value, string slot)
     {
-        if (list.Contains(slot)) return false;
-        list.Add(slot);
-        return true;
-    });
-
-    void RemoveFromIndex(string kind, string value, string slot) => UpdateIndex(kind, value, list => list.Remove(slot));
-
-    List<string> TakeIndex(string kind, string value)
-    {
-        var taken = new List<string>();
-        UpdateIndex(kind, value, list =>
+        var cap = options.MaxSessionsPerSubject;
+        var over = new List<string>();
+        if (!TryUpdateIndex(kind, value, list =>
         {
-            taken = new List<string>(list);
-            list.Clear();
-            return taken.Count > 0;
-        });
-        return taken;
+            over.Clear();
+            if (list.Contains(slot)) return false;
+            list.Add(slot);
+            while (cap > 0 && list.Count > cap)
+            {
+                over.Add(list[0]);
+                list.RemoveAt(0);
+            }
+            return true;
+        }))
+        {
+            throw new InvalidOperationException("token cache: the session could not be indexed (too many concurrent writes, or the index key is not available)");
+        }
+        foreach (var oldest in over)
+        {
+            // Ended, not merely unlisted: a session that is in the store must
+            // stay findable by the events that name it.
+            var raw = backend.Get(oldest);
+            if (raw == null) continue;
+            if (Decode(oldest, raw, out var gone) == TokenCacheOpen.Opened && gone != null)
+            {
+                if (backend.CompareAndSet(oldest, raw, null)) Unindex(oldest, gone);
+            }
+            else
+            {
+                backend.CompareAndSet(oldest, raw, null);
+            }
+        }
+    }
+
+    void RemoveFromIndex(string kind, string value, string slot) => TryUpdateIndex(kind, value, list => list.Remove(slot));
+
+    List<string> ReadListed(string kind, string value)
+    {
+        var slot = TokenCacheSlots.Index(keys, kind, value);
+        var raw = indexes.Get(slot);
+        if (raw == null) return new List<string>();
+        var opened = ReadIndex(slot, raw, out var list);
+        if (opened == TokenCacheOpen.NoKey) throw new InvalidOperationException("token cache: an index could not be read (the index key is not available)");
+        return list ?? new List<string>();
     }
 
     // A compare-and-set loop over one index entry, so two processes adding
-    // sessions of one person at once both land. An entry this process cannot
-    // open (a key it lacks, a provider that failed) is left as it is.
-    void UpdateIndex(string kind, string value, Func<List<string>, bool> change)
+    // sessions of one person at once both land. False when it could not be
+    // written: out of attempts, or an entry this process cannot open (the
+    // provider failed), which is left as it is.
+    bool TryUpdateIndex(string kind, string value, Func<List<string>, bool> change)
     {
         var slot = TokenCacheSlots.Index(keys, kind, value);
         for (var attempt = 0; attempt < Attempts; attempt++)
@@ -557,13 +594,14 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             if (raw != null)
             {
                 var opened = ReadIndex(slot, raw, out var read);
-                if (opened == TokenCacheOpen.NoKey) return;
+                if (opened == TokenCacheOpen.NoKey) return false;
                 if (read != null) list = read;
             }
-            if (!change(list)) return;
+            if (!change(list)) return true;
             var next = list.Count == 0 ? null : WriteIndex(slot, list);
-            if (indexes.CompareAndSet(slot, raw, next)) return;
+            if (indexes.CompareAndSet(slot, raw, next)) return true;
         }
+        return false;
     }
 
     TokenCacheOpen ReadIndex(string slot, string raw, out List<string>? list)
@@ -622,22 +660,33 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     {
         const string Kid = "idx";
         readonly ICacheKeyProvider keys;
-        byte[]? derived;
+        // The index key the seal key was derived from, and the seal key:
+        // derived again when the provider's index key changes. Rotating the
+        // index key renames every slot, so the old index entries are orphaned
+        // (the sessions under them too): see docs/token-cache.md.
+        sealed class Derivation
+        {
+            public readonly byte[] From;
+            public readonly byte[] Key;
+
+            public Derivation(byte[] from, byte[] key)
+            {
+                From = from;
+                Key = key;
+            }
+        }
+
+        Derivation? derived;
 
         public IndexSealKeys(ICacheKeyProvider keys) => this.keys = keys;
 
         byte[] Derived()
         {
-            var held = Volatile.Read(ref derived);
-            if (held != null) return held;
             var index = keys.IndexKey();
+            var held = Volatile.Read(ref derived);
+            if (held != null && CryptographicOperations.FixedTimeEquals(held.From, index)) return held.Key;
             var made = HMACSHA256.HashData(index, Encoding.ASCII.GetBytes("iya-token-cache/v1 index seal"));
-            var won = Interlocked.CompareExchange(ref derived, made, null);
-            if (won != null)
-            {
-                CryptographicOperations.ZeroMemory(made);
-                return won;
-            }
+            Volatile.Write(ref derived, new Derivation((byte[])index.Clone(), made));
             return made;
         }
 
