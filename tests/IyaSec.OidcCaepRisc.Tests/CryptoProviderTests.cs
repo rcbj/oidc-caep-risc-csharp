@@ -82,11 +82,13 @@ public class CryptoProviderTests
         Assert.True(IdToken.SignatureVerifies(token, alg, keys, secret));
         if (!hmac) SecEvent.VerifyCompactJws(token, keys);
         var parts = token.Split('.');
-        Assert.NotNull(NonCanonical(parts[2]));
+        // A segment whose length is a multiple of four has no unused bits (an RSA-3072 signature).
+        var tried = 0;
         for (var index = 0; index < 3; index++)
         {
             var altered = NonCanonical(parts[index]);
             if (altered == null) continue;
+            tried++;
             var copy = (string[])parts.Clone();
             copy[index] = altered;
             var bad = string.Join('.', copy);
@@ -103,6 +105,7 @@ public class CryptoProviderTests
                 });
             }
         }
+        Assert.True(tried > 0);
         // A JWK member with a non-canonical last character is not a key.
         if (!hmac && (string)keys[0]["kty"]! is "RSA" or "EC" or "OKP")
         {
