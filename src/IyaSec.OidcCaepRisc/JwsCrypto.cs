@@ -10,6 +10,8 @@ namespace IyaSec.Oidc;
 /// JWS sign and verify. Verification covers every algorithm in <see cref="SignatureAlgorithms.Jws"/>
 /// (RSA, ECDSA including ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA, composite ML-DSA),
 /// plus HMAC when an ID token names it. The relying party signs with <see cref="JwsSigningKey"/>.
+/// Who does the cryptography of each algorithm is <see cref="AlgorithmTable"/>: Microsoft.IdentityModel
+/// for RS*, PS*, ES256/384/512 and HS*, this library's own code for the rest (<see cref="JoseProviders"/>).
 /// </summary>
 public static class JwsCrypto
 {
@@ -173,14 +175,9 @@ public static class JwsCrypto
         try
         {
             if (spec[2] is "eddsa" or "jwk") throw new OidcError("protocol", "the client assertion could not be signed: " + alg + " is verified but not signed by this library");
-            if (spec[0] == "RSA" && key.Rsa != null)
-            {
-                return key.Rsa.SignData(input, Hash(spec[1]), spec[2] == "pss" ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1);
-            }
-            if (spec[0] == "EC" && key.Ec != null)
-            {
-                return key.Ec.SignData(input, Hash(spec[1]), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-            }
+            // Microsoft.IdentityModel signs (JoseProviders, a Standard row of AlgorithmTable).
+            if (spec[0] == "RSA" && key.Rsa != null) return JoseProviders.SignStandard(alg, key.Rsa, input)!;
+            if (spec[0] == "EC" && key.Ec != null) return JoseProviders.SignStandard(alg, key.Ec, input)!;
             throw new OidcError("protocol", "the client assertion could not be signed: key type does not match " + alg);
         }
         catch (OidcError)
@@ -201,22 +198,10 @@ public static class JwsCrypto
             var jwk = key.Jwk;
             return SignatureAlgorithms.VerifyJws(alg, name => AsString(jwk, name), input, signature);
         }
-        try
-        {
-            if (spec[0] == "RSA" && key.Rsa != null)
-            {
-                return key.Rsa.VerifyData(input, signature, Hash(spec[1]), spec[2] == "pss" ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1);
-            }
-            if (spec[0] == "EC" && key.Ec != null)
-            {
-                return key.Ec.VerifyData(input, signature, Hash(spec[1]), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-            }
-            return false;
-        }
-        catch (CryptographicException)
-        {
-            return false;
-        }
+        // A key in hand (RS*, PS*, ES256/384/512): Microsoft.IdentityModel verifies.
+        if (spec[0] == "RSA" && key.Rsa != null) return JoseProviders.VerifyStandard(alg, key.Rsa, input, signature);
+        if (spec[0] == "EC" && key.Ec != null) return JoseProviders.VerifyStandard(alg, key.Ec, input, signature);
+        return false;
     }
 
     /// <summary>
@@ -235,28 +220,8 @@ public static class JwsCrypto
     {
         if (!Algs.TryGetValue(alg, out var spec) || spec[2] != "hmac") return false;
         if (secret == null || secret.Length < HmacMinimumSecret(alg)) return false;
-        try
-        {
-            var mac = spec[1] switch
-            {
-                "SHA-384" => HMACSHA384.HashData(secret, input),
-                "SHA-512" => HMACSHA512.HashData(secret, input),
-                _ => HMACSHA256.HashData(secret, input),
-            };
-            return CryptographicOperations.FixedTimeEquals(mac, signature);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
+        return JoseProviders.VerifyHmacRaw(alg, secret, input, signature);
     }
-
-    static HashAlgorithmName Hash(string name) => name switch
-    {
-        "SHA-384" => HashAlgorithmName.SHA384,
-        "SHA-512" => HashAlgorithmName.SHA512,
-        _ => HashAlgorithmName.SHA256,
-    };
 
     static byte[] Unsigned(byte[] raw) => raw.Length > 1 && raw[0] == 0 ? raw[1..] : raw;
 
