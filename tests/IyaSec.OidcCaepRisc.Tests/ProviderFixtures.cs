@@ -18,7 +18,7 @@ static class ProviderFixtures
     /// <summary>
     /// The key rules hold in every JoseProviders entry point, not only in the callers above them:
     /// RS256 with an RSA key of 1024 bits neither verifies nor signs where 2048 bits does, an
-    /// algorithm with no row signs nothing, HS512 needs a 64-octet secret, and ES256 needs a P-256 key.
+    /// algorithm with no row signs nothing, HS512 needs a 64-octet secret (in both HMAC methods), and ES256 needs a P-256 key.
     /// </summary>
     internal static void KeyRulesHold()
     {
@@ -44,6 +44,9 @@ static class ProviderFixtures
             var secret = new byte[length];
             RandomNumberGenerator.Fill(secret);
             Assert.Equal(fits, JoseProviders.VerifyHmacRaw("HS512", secret, data, HMACSHA512.HashData(secret, data)));
+            var compact = B64(Encoding.UTF8.GetBytes("{\"alg\":\"HS512\"}")) + "." + B64(Encoding.UTF8.GetBytes("{\"n\":1}"));
+            var mac = HMACSHA512.HashData(secret, Encoding.ASCII.GetBytes(compact));
+            Assert.Equal(fits, JoseProviders.VerifyHmacCompact(compact + "." + B64(mac), "HS512", secret));
         }
         using var k1 = ECDsa.Create(ECCurve.CreateFromValue("1.3.132.0.10"));
         Assert.False(JoseProviders.VerifyStandard("ES256", k1, data, k1.SignData(data, HashAlgorithmName.SHA256)));

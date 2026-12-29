@@ -210,9 +210,13 @@ public static class IdToken
     public static bool SignatureVerifies(string token, string alg, IReadOnlyList<Dictionary<string, object?>> jwks, byte[] secret)
     {
         var parts = token.Split('.');
+        if (parts.Length != 3) throw new OidcError("signature", "the ID token is not a compact JWS: not a compact JWS");
         byte[] signature;
         try
         {
+            // Every segment strictly, before either provider sees the token.
+            Codec.B64UrlDecode(parts[0], "header");
+            Codec.B64UrlDecode(parts[1], "payload");
             signature = Codec.B64UrlDecode(parts[2], "signature");
         }
         catch (Exception err)

@@ -113,6 +113,36 @@ public class CryptoProviderTests
             });
         }
         Assert.True(tried > 0);
+        // The header and payload again, re-signed over the altered text, so that only the strict
+        // decoding can refuse them (for the two tokens whose key is at hand: HS256, RS256-2048).
+        var input = parts[0] + "." + parts[1];
+        if (Resign(vector, alg, secret, input) is { } same)
+        {
+            var control = input + "." + same;
+            Assert.True(IdToken.SignatureVerifies(control, alg, keys, secret));
+            var resigned = 0;
+            for (var index = 0; index < 2; index++)
+            {
+                var altered = NonCanonical(parts[index]);
+                if (altered == null) continue;
+                resigned++;
+                var copy = (string[])parts.Clone();
+                copy[index] = altered;
+                var alteredInput = copy[0] + "." + copy[1];
+                var bad = alteredInput + "." + Resign(vector, alg, secret, alteredInput);
+                var err = Assert.ThrowsAny<Exception>(() =>
+                {
+                    if (!IdToken.SignatureVerifies(bad, alg, keys, secret)) throw new OidcError("signature", "refused");
+                });
+                Assert.Contains("not base64url", err.Message);
+                if (!hmac) Assert.Contains("not base64url", Assert.Throws<OidcError>(() => SecEvent.VerifyCompactJws(bad, keys)).Message);
+            }
+            Assert.True(resigned > 0);
+        }
+        else
+        {
+            Assert.DoesNotContain(name, new[] { "HS256", "RS256-2048" });
+        }
         // A JWK member that is not canonical base64url is not a key: one whose last character has
         // unused bits set, and one with padding (which covers a member whose length is a multiple of four).
         if (!hmac)
@@ -243,6 +273,7 @@ public class CryptoProviderTests
         var signature = rsa.SignData(System.Text.Encoding.ASCII.GetBytes(input), System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
         return new JsonObject
         {
+            ["private_pkcs8"] = Convert.ToBase64String(rsa.ExportPkcs8PrivateKey()),
             ["alg"] = "RS256",
             ["token"] = input + "." + B64(signature),
             ["jwks"] = new JsonObject
@@ -250,6 +281,24 @@ public class CryptoProviderTests
                 ["keys"] = new JsonArray(new JsonObject { ["kty"] = "RSA", ["kid"] = "rs-2048", ["n"] = B64(key.Modulus!), ["e"] = B64(key.Exponent!) }),
             },
         };
+    }
+
+    /// <summary>
+    /// A fresh signature over <paramref name="input"/>, base64url, when the key is at hand: the HS256
+    /// vector's secret, or RS256-2048's private key; otherwise null.
+    /// </summary>
+    static string? Resign(JsonObject vector, string alg, byte[] secret, string input)
+    {
+        static string B64(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var data = System.Text.Encoding.ASCII.GetBytes(input);
+        if (alg == "HS256") return B64(System.Security.Cryptography.HMACSHA256.HashData(secret, data));
+        if (alg == "RS256" && vector["private_pkcs8"] is { } pkcs8)
+        {
+            using var rsa = System.Security.Cryptography.RSA.Create();
+            rsa.ImportPkcs8PrivateKey(Convert.FromBase64String((string)pkcs8!), out _);
+            return B64(rsa.SignData(data, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1));
+        }
+        return null;
     }
 
     /// <summary>The segment with its last character's unused low bit set, or null when it has no unused bits.</summary>
