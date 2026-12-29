@@ -70,11 +70,15 @@ public static class SecEvent
         {
             throw new OidcError("signature", "the SET's signature is not base64url", err);
         }
-        var data = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
+        // Candidates in order, as before: one whose key cannot be read is refused; each one that
+        // passes the key rules goes to JsonWebTokenHandler (JoseProviders, AlgorithmTable).
         foreach (var jwk in candidates)
         {
-            using var key = JwsCrypto.PublicKey(jwk);
-            if (JwsCrypto.Verify(key, alg, data, signature))
+            using (JwsCrypto.PublicKey(jwk))
+            {
+            }
+            Func<string, string?> member = name => jwk.GetValueOrDefault(name) as string;
+            if (SignatureAlgorithms.JwkFits(alg, member, signature) && JoseProviders.VerifyCompact(token!, alg, new[] { member }) >= 0)
             {
                 return new Dictionary<string, object?> { ["header"] = header, ["payload"] = payload };
             }

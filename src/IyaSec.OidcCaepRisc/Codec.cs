@@ -13,12 +13,8 @@ public static class Codec
 
     public static byte[] B64UrlDecode(string? value, string what)
     {
-        if (value == null || !System.Text.RegularExpressions.Regex.IsMatch(value, "^[A-Za-z0-9_-]*$"))
-        {
-            throw new ArgumentException(what + " is not base64url");
-        }
-        var padded = value.Length % 4 == 0 ? value : value + new string('=', 4 - (value.Length % 4));
-        return Convert.FromBase64String(padded.Replace('-', '+').Replace('_', '/'));
+        // Strict (RFC 7515 section 2): the URL-safe alphabet, no padding, and zero unused bits.
+        return SignatureAlgorithms.B64Url(value) ?? throw new ArgumentException(what + " is not base64url");
     }
 
     public static string RandomToken()

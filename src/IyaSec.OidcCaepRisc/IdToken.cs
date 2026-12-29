@@ -210,7 +210,6 @@ public static class IdToken
     public static bool SignatureVerifies(string token, string alg, IReadOnlyList<Dictionary<string, object?>> jwks, byte[] secret)
     {
         var parts = token.Split('.');
-        var input = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
         byte[] signature;
         try
         {
@@ -228,29 +227,19 @@ public static class IdToken
             {
                 throw new OidcError("signature", "the ID token was refused: the client secret is " + secret.Length + " octets; " + alg + " needs at least " + minimum + " (RFC 7518 section 3.2)");
             }
-            return JwsCrypto.VerifyHmac(secret, alg, input, signature);
+            return JoseProviders.VerifyHmacCompact(token, alg, secret);
         }
         var header = Part(token, 0);
         var kid = header.GetValueOrDefault("kid") as string;
         var keys = Candidates(jwks, alg, kid);
         if (keys.Count == 0) throw new OidcError("signature", "signature verification failed: no applicable key");
-        foreach (var jwk in keys)
-        {
-            JwsCrypto.Material key;
-            try
-            {
-                key = JwsCrypto.PublicKey(jwk);
-            }
-            catch (OidcError)
-            {
-                continue;
-            }
-            using (key)
-            {
-                if (JwsCrypto.Verify(key, alg, input, signature)) return true;
-            }
-        }
-        return false;
+        // The key rules stay here, above both providers; JsonWebTokenHandler then parses and
+        // verifies the token with the keys that pass them (JoseProviders, AlgorithmTable).
+        var fitting = keys
+            .Select(jwk => (Func<string, string?>)(name => jwk.GetValueOrDefault(name) as string))
+            .Where(member => SignatureAlgorithms.JwkFits(alg, member, signature))
+            .ToList();
+        return JoseProviders.VerifyCompact(token, alg, fitting) >= 0;
     }
 
     static List<Dictionary<string, object?>> Candidates(IReadOnlyList<Dictionary<string, object?>> jwks, string alg, string? kid)

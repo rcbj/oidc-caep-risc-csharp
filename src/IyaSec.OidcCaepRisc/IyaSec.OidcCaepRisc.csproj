@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <RootNamespace>IyaSec.Oidc</RootNamespace>
     <AssemblyName>IyaSec.OidcCaepRisc</AssemblyName>
-    <Version>0.2.1</Version>
+    <Version>0.3.0</Version>
     <Description>Confidential OpenID Connect relying party and one CAEP/RISC poll stream</Description>
     <Authors>Iya CyberSecurity Solutions, LLC</Authors>
     <Copyright>2026 Iya CyberSecurity Solutions, LLC</Copyright>
@@ -25,8 +25,17 @@
     SLH-DSA: .NET 10 has no EdDSA at all, and its MLDsa/SlhDsa need OpenSSL 3.5 or a recent
     Windows build (SlhDsa is still [Experimental]). RSA and NIST-curve ECDSA stay on the platform.
   -->
+  <!--
+    The standard libraries (AlgorithmTable says which algorithm each one does):
+    Microsoft.IdentityModel.JsonWebTokens parses and verifies every JWS, and signs RS*, PS* and
+    ES256/384/512; jose-jwt parses and decrypts every JWE except HPKE Integrated. What they do not
+    implement yet is this library's own code, plugged into them (CustomCryptoProvider,
+    RegisterJwa).
+  -->
   <ItemGroup>
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.26.0" />
+    <PackageReference Include="jose-jwt" Version="5.4.0" />
   </ItemGroup>
 
   <ItemGroup>
