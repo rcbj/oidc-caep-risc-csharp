@@ -55,6 +55,8 @@ public sealed class RelyingParty
 #if IYA_PEP
         this.pep = pep;
 #endif
+        cacheOptions = CacheOptionsOf(config);
+        store = new MemorySessionTokenStore(cacheOptions.MaxSessions, cacheOptions);
         algorithms = Discovery.IdTokenAlgorithms(Jsons.List(metadata.GetValueOrDefault("id_token_signing_alg_values_supported")),
             config.GetValueOrDefault("idTokenSignedResponseAlg") == null ? null : Convert.ToString(config["idTokenSignedResponseAlg"]),
             Strings(config.GetValueOrDefault("idTokenSigningAlgs")));
@@ -76,8 +78,30 @@ public sealed class RelyingParty
     /// Where the tokens of completed sign-ins are kept, keyed by session identifier. The default
     /// is an in-memory store; replace it with a shared store when several processes serve one
     /// application.
+    /// <para>
+    /// The default is a <see cref="MemorySessionTokenStore"/>: entries encrypted with a random key
+    /// held only in memory, slot keys hashed, the <c>tokenCache</c> lifetimes checked at read. A
+    /// <see cref="ProtectedSessionTokenStore"/> the application builds (over its own
+    /// <see cref="ITokenCacheStore"/> and, to encrypt, a key provider) is used as it is. Any other
+    /// <see cref="ISessionTokenStore"/> is keyed by <see cref="TokenCacheSlots.Sha256"/> of the
+    /// session id and keeps its entries unencrypted, with one warning (docs/token-cache.md).
+    /// </para>
     /// </summary>
-    public ISessionTokenStore SessionStore { get; set; } = new MemorySessionTokenStore();
+    public ISessionTokenStore SessionStore
+    {
+        get => store;
+        set
+        {
+            store = value ?? throw new ArgumentNullException(nameof(value));
+            if (value is not ProtectedSessionTokenStore)
+            {
+                ProtectedSessionTokenStore.Warn(null, "token cache: SessionStore is an ISessionTokenStore of the application's own and its entries are not encrypted; wrap an ITokenCacheStore in ProtectedSessionTokenStore with a key provider, see docs/token-cache.md");
+            }
+        }
+    }
+
+    volatile ISessionTokenStore store;
+    readonly TokenCacheOptions cacheOptions;
 
     public static RelyingParty FromFile(string path) => Create(Config.ReadConfigFile(path));
 
@@ -410,7 +434,11 @@ public sealed class RelyingParty
         }
         var login = LoginFrom(tokens, claims);
         login.SessionId = Text(sessionId) ? sessionId! : Codec.RandomToken();
-        SessionStore.Set(login.SessionId, Held(login));
+        var kept = Held(login);
+        kept.CreatedAt = DateTime.UtcNow;
+        kept.LastUsedAt = kept.CreatedAt;
+        kept.Version = 1;
+        lock (SessionGate(login.SessionId)) store.Set(Slot(login.SessionId), kept);
         RememberSession(login);
         return login;
     }
@@ -424,7 +452,7 @@ public sealed class RelyingParty
     /// </summary>
     public string SessionAccessToken(string sessionId)
     {
-        var held = SessionStore.Get(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
+        var held = Read(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
         if (Fresh(held)) return held.AccessToken;
         // Single flight per session: one caller refreshes, and the others wait
         // and then read what it stored. Without this, a provider that rotates
@@ -432,11 +460,12 @@ public sealed class RelyingParty
         // each of those would sign the person out.
         lock (SessionGate(sessionId))
         {
-            held = SessionStore.Get(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
+            held = Read(sessionId) ?? throw new OidcError("session", "there are no tokens for this session");
             if (Fresh(held)) return held.AccessToken;
             if (!Text(held.RefreshToken))
             {
-                RemoveSession(sessionId);
+                store.CompareAndSet(Slot(sessionId), held.Version, null);
+                ForgetLogin(sessionId);
                 throw new OidcError("session", "the session's access token has expired and there is no refresh token");
             }
             Login refreshed;
@@ -454,33 +483,113 @@ public sealed class RelyingParty
             {
                 // Another process sharing the session store may have refreshed
                 // with the same (now spent) refresh token: its tokens win, and
-                // the session is kept.
-                var now = SessionStore.Get(sessionId);
-                if (now != null && now.RefreshToken != held.RefreshToken && Fresh(now)) return now.AccessToken;
-                RemoveSession(sessionId);
+                // the session is kept. The store is read once again.
+                var now = Read(sessionId);
+                if (err.OauthError == "invalid_grant" && now != null && now.Version == held.Version)
+                {
+                    // The other process's answer may still be on its way to
+                    // the store: one more read, a moment later.
+                    Thread.Sleep(RotationGraceMs);
+                    now = Read(sessionId);
+                }
+                if (now != null && now.Version != held.Version && now.RefreshToken != held.RefreshToken && Fresh(now)) return now.AccessToken;
+                // Delete only the entry that was read: a newer one is another
+                // process's, and it decides about that.
+                if (!store.CompareAndSet(Slot(sessionId), held.Version, null) && now != null && Fresh(now)) return now.AccessToken;
+                ForgetLogin(sessionId);
                 throw new OidcError("session", "the session's tokens could not be refreshed: " + err.Message, err, err.OauthError);
             }
             if (!Text(refreshed.Subject)) refreshed.Subject = held.Subject;
             refreshed.SessionId = sessionId;
-            // Never resurrect: a session removed while the refresh ran (by a
-            // store shared with another process) stays removed.
-            if (SessionStore.Get(sessionId) == null) throw new OidcError("session", "the session ended while its tokens were refreshed");
-            SessionStore.Set(sessionId, Held(refreshed));
+            var next = Held(refreshed);
+            next.Sid ??= held.Sid;
+            next.Email ??= held.Email;
+            next.CreatedAt = held.CreatedAt;
+            next.LastUsedAt = DateTime.UtcNow;
+            next.Version = held.Version + 1;
+            // Compare-and-set against the version read: a session removed
+            // while the refresh ran (sign-out, a Shared Signals event, another
+            // process) stays removed, and a newer entry is not overwritten.
+            if (!store.CompareAndSet(Slot(sessionId), held.Version, next))
+            {
+                var now = Read(sessionId) ?? throw new OidcError("session", "the session ended while its tokens were refreshed");
+                if (Fresh(now)) return now.AccessToken;
+                throw new OidcError("session", "the session changed while its tokens were refreshed");
+            }
             RememberSession(refreshed);
             return refreshed.AccessToken;
         }
     }
 
+    /// <summary>
+    /// The tokens kept for a session, or null when there is none (or it has expired: the
+    /// <c>tokenCache</c> lifetimes are checked here, and an expired entry is removed). The
+    /// relying party's own way to read <see cref="SessionStore"/>, whatever store it is.
+    /// </summary>
+    public SessionTokens? SessionTokensFor(string sessionId) => Read(sessionId);
+
+    // How long a refresh answered invalid_grant waits before its last read of
+    // the store, for another process's rotation to land.
+    const int RotationGraceMs = 250;
+
     static bool Fresh(SessionTokens held) => held.ExpiresAt == null || held.ExpiresAt.Value > DateTime.UtcNow.AddSeconds(30);
+
+    // The key a session is kept under: a protected store hashes it with its
+    // own index key; any other store is given the SHA-256 of it.
+    string Slot(string sessionId) => store is ProtectedSessionTokenStore ? sessionId : TokenCacheSlots.Sha256(sessionId);
+
+    SessionTokens? Read(string sessionId)
+    {
+        var current = store;
+        var slot = current is ProtectedSessionTokenStore ? sessionId : TokenCacheSlots.Sha256(sessionId);
+        var held = current.Get(slot);
+        if (held == null || current is ProtectedSessionTokenStore) return held;
+        // An application's own store: the lifetimes and the touch are
+        // checked here, the store's compare-and-set doing the write.
+        var now = DateTime.UtcNow;
+        if (cacheOptions.Expired(held.CreatedAt, held.LastUsedAt, now))
+        {
+            current.CompareAndSet(slot, held.Version, null);
+            return null;
+        }
+        if (held.LastUsedAt != default && now - held.LastUsedAt >= cacheOptions.TouchInterval)
+        {
+            var touched = held.Copy();
+            touched.LastUsedAt = now;
+            current.CompareAndSet(slot, held.Version, touched);
+        }
+        return held;
+    }
 
     /// <summary>Forgets a session's tokens and the sign-in <see cref="DecideSession"/> reads.</summary>
     public void RemoveSession(string sessionId)
     {
         lock (SessionGate(sessionId))
         {
-            SessionStore.Remove(sessionId);
-            logins.TryRemove(sessionId, out _);
+            store.Remove(Slot(sessionId));
+            ForgetLogin(sessionId);
         }
+    }
+
+    /// <summary>
+    /// Removes the cached tokens of every session of a subject (<c>sub</c>), of a provider session
+    /// (<c>sid</c>), or of an email address, in every process sharing <see cref="SessionStore"/>.
+    /// The Shared Signals receiver calls it; an application may too. A store of the application's
+    /// own that does not implement <see cref="ISessionTokenStore.RemoveMatching"/> removes nothing
+    /// here (the receiver still removes the sessions it tracks). Returns the number removed.
+    /// </summary>
+    public int RemoveSessionsOf(string? subject, string? providerSession, string? email) =>
+        store.RemoveMatching(subject, providerSession, email);
+
+    static TokenCacheOptions CacheOptionsOf(IReadOnlyDictionary<string, object?> config)
+    {
+        var options = new TokenCacheOptions();
+        var section = Jsons.Map(config.GetValueOrDefault("tokenCache"));
+        if (section == null) return options;
+        if (section.GetValueOrDefault("idleTimeoutSec") is { } idle) options.IdleTimeout = TimeSpan.FromSeconds(Config.AsDouble(idle));
+        if (section.GetValueOrDefault("absoluteLifetimeSec") is { } absolute) options.AbsoluteLifetime = TimeSpan.FromSeconds(Config.AsDouble(absolute));
+        if (section.GetValueOrDefault("maxSessions") is { } most) options.MaxSessions = (int)Config.AsDouble(most);
+        return options;
     }
 
     /// <summary>
@@ -517,7 +626,9 @@ public sealed class RelyingParty
     /// </summary>
     public Decision DecideSession(string sessionId, Access access, IReadOnlyDictionary<string, object?>? userinfo = null)
     {
-        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(sessionId, out var login))
+        // The session must still be in the token cache: one ended by sign-out,
+        // a Shared Signals event or its lifetime, in any process, is no session.
+        if (string.IsNullOrEmpty(sessionId) || !logins.TryGetValue(TokenCacheSlots.Sha256(sessionId), out var login) || Read(sessionId) == null)
         {
             return Decision.Deny("no signed-in session");
         }
@@ -529,8 +640,31 @@ public sealed class RelyingParty
     public void RememberSession(Login login)
     {
         if (string.IsNullOrEmpty(login.SessionId)) return;
-        logins[login.SessionId] = login;
+        // Kept without its tokens (the token cache holds those, encrypted),
+        // under the hash of the session id, and bounded like the cache.
+        var kept = new Login
+        {
+            Subject = login.Subject,
+            Issuer = login.Issuer,
+            Claims = login.Claims,
+            TokenType = login.TokenType,
+            Email = login.Email,
+            Name = login.Name,
+            PreferredUsername = login.PreferredUsername,
+            Sid = login.Sid,
+            ExpiresAt = login.ExpiresAt,
+            Scope = login.Scope,
+            SessionId = login.SessionId,
+        };
+        var slot = TokenCacheSlots.Sha256(login.SessionId);
+        if (!logins.ContainsKey(slot) && logins.Count >= cacheOptions.MaxSessions)
+        {
+            foreach (var oldest in logins.Keys.Take(logins.Count - cacheOptions.MaxSessions + 1).ToList()) logins.TryRemove(oldest, out _);
+        }
+        logins[slot] = kept;
     }
+
+    void ForgetLogin(string sessionId) => logins.TryRemove(TokenCacheSlots.Sha256(sessionId), out _);
 
     /// <summary>Stops the PEP's background thread. The DPoP key is left in place.</summary>
     public void Stop()
@@ -879,6 +1013,8 @@ public sealed class RelyingParty
 
     static SessionTokens Held(Login login) => new()
     {
+        Sid = login.Sid,
+        Email = login.Email,
         Subject = login.Subject,
         AccessToken = login.AccessToken,
         TokenType = login.TokenType,
@@ -954,6 +1090,9 @@ public sealed class RelyingParty
         public string? ExpectedSub { get; set; }
         /// <summary>The <c>acr_values</c> requested (space-separated); the ID token's <c>acr</c> must be one of them.</summary>
         public string? AcrValues { get; set; }
+
+        /// <summary>Names no state, nonce or code verifier.</summary>
+        public override string ToString() => "Transaction(redirectUri=" + RedirectUri + ", state=[redacted], nonce=[redacted], codeVerifier=[redacted])";
     }
 
     public sealed class AuthorizeOptions
@@ -984,6 +1123,11 @@ public sealed class RelyingParty
         public string? Scope { get; set; }
         /// <summary>The key the sign-in's tokens are kept under in <see cref="SessionStore"/>.</summary>
         public string SessionId { get; set; } = "";
+
+        /// <summary>Names the subject, never a token or the session id.</summary>
+        public override string ToString() =>
+            "Login(subject=" + Subject + ", tokenType=" + TokenType + ", accessToken=[redacted], idToken=[redacted], refreshToken=" +
+            (RefreshToken == null ? "none" : "[redacted]") + ")";
     }
 
     public sealed class Credentials
@@ -992,5 +1136,8 @@ public sealed class RelyingParty
         public string TokenType { get; set; } = "";
         public DateTime? ExpiresAt { get; set; }
         public string? Scope { get; set; }
+
+        /// <summary>Names the token type and scope, never the token.</summary>
+        public override string ToString() => "Credentials(tokenType=" + TokenType + ", scope=" + Scope + ", accessToken=[redacted])";
     }
 }

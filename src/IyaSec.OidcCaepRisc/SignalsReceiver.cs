@@ -383,6 +383,17 @@ public sealed class SignalsReceiver
                 ["sessions"] = sessions,
                 ["ended"] = ends,
             };
+            if (party != null && RevokesTokens(eventType))
+            {
+                try
+                {
+                    signal["cacheEntriesRemoved"] = RemoveCachedTokens(eventType, subject);
+                }
+                catch (Exception err)
+                {
+                    log.Warn("ssf: removing the cached tokens for " + eventType + " failed: " + err.Message);
+                }
+            }
             if (payload.GetValueOrDefault("iat") is byte or short or int or long or float or double or decimal) signal["iat"] = payload["iat"];
             if (payload.GetValueOrDefault("txn") is string txn) signal["txn"] = txn;
             if (ends)
@@ -435,6 +446,39 @@ public sealed class SignalsReceiver
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// The events that remove the relying party's cached tokens of the sessions they name, through
+    /// its <see cref="RelyingParty.SessionStore"/>, so every process sharing that store sees it:
+    /// CAEP <c>session-revoked</c>, <c>credential-change</c> and <c>token-claims-change</c> (the
+    /// next request signs in again), and RISC <c>sessions-revoked</c>, <c>account-disabled</c>,
+    /// <c>account-purged</c>, <c>credential-compromise</c> and <c>identifier-changed</c>. Only with
+    /// <see cref="Builder.WithRelyingParty"/>; whether the application's own sessions end is still
+    /// <see cref="Builder.WithEndOn"/>'s list.
+    /// </summary>
+    public static readonly IReadOnlyList<string> TokenRemovingEvents = new[]
+    {
+        Events.Event["sessionRevoked"], Events.Event["credentialChange"], Events.Event["tokenClaimsChange"],
+        Events.Event["sessionsRevoked"], Events.Event["accountDisabled"], Events.Event["accountPurged"],
+        Events.Event["credentialCompromise"], Events.Event["identifierChanged"],
+    };
+
+    static bool RevokesTokens(string eventType) => TokenRemovingEvents.Contains(eventType);
+
+    // A session-revoked that names the provider session removes that session
+    // only; without one, and for every other event, every session of the
+    // person (by subject, and by email when the event names one).
+    int RemoveCachedTokens(string eventType, Dictionary<string, object?> subject)
+    {
+        var person = subject.GetValueOrDefault("person") as string;
+        var email = subject.GetValueOrDefault("email") as string;
+        if (Events.Event["sessionRevoked"] == eventType && subject.GetValueOrDefault("idpSession") is string idp && idp.Length > 0)
+        {
+            return party!.RemoveSessionsOf(null, idp, null);
+        }
+        if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return 0;
+        return party!.RemoveSessionsOf(person, null, email);
     }
 
     List<string> SessionsFor(string eventType, Dictionary<string, object?> subject)

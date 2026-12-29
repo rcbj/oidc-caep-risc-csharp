@@ -1,0 +1,526 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+using System.Security.Cryptography;
+using System.Text;
+using IyaSec.Oidc;
+using Xunit;
+
+namespace IyaSec.OidcCaepRisc.Tests;
+
+/// <summary>
+/// The token cache's protection (docs/token-cache.md): encrypted envelopes, key providers and
+/// rotation, hashed slot keys, lifetimes at read, compare-and-set, redaction, and the defaults
+/// with every opt-in option off.
+/// </summary>
+public class TokenCacheTests
+{
+    static SessionTokens Tokens(string subject, string? sid = null, string? email = null, string access = "at-secret-value") => new()
+    {
+        Subject = subject, Sid = sid, Email = email, AccessToken = access, TokenType = "Bearer",
+        RefreshToken = "rt-secret-value", IdToken = "id-secret-value", ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+    };
+
+    static byte[] Key(byte fill) => Enumerable.Repeat(fill, 32).ToArray();
+
+    /// <summary>A store that counts its writes and can be looked into.</summary>
+    sealed class Recording : ITokenCacheStore
+    {
+        public readonly MemoryTokenCacheStore Inner = new();
+        public readonly Dictionary<string, string> Seen = new();
+        public int Writes;
+
+        public string? Get(string slot) => Inner.Get(slot);
+
+        public void Set(string slot, string entry)
+        {
+            Interlocked.Increment(ref Writes);
+            lock (Seen) Seen[slot] = entry;
+            Inner.Set(slot, entry);
+        }
+
+        public void Remove(string slot) => Inner.Remove(slot);
+
+        public bool CompareAndSet(string slot, string? expected, string? next)
+        {
+            var swapped = Inner.CompareAndSet(slot, expected, next);
+            if (swapped && next != null)
+            {
+                Interlocked.Increment(ref Writes);
+                lock (Seen) Seen[slot] = next;
+            }
+            return swapped;
+        }
+
+        public bool AtomicCompareAndSet => true;
+    }
+
+    [Fact]
+    public void TheDefaultStoreEncryptsWithAMemoryKeyAndHashesItsSlots()
+    {
+        var backend = new Recording();
+        var store = new ProtectedSessionTokenStore(backend);
+        Assert.True(store.Encrypted);
+        store.Set("session-raw-id", Tokens("alice", "sid-a", "alice@example.com"));
+        Assert.NotEmpty(backend.Seen);
+        foreach (var entry in backend.Seen)
+        {
+            Assert.DoesNotContain("session-raw-id", entry.Key);
+            Assert.DoesNotContain("alice", entry.Key);
+            Assert.DoesNotContain("at-secret-value", entry.Value);
+            Assert.DoesNotContain("rt-secret-value", entry.Value);
+            Assert.DoesNotContain("alice", entry.Value);
+            Assert.StartsWith("{\"v\":1,\"kid\":\"mem-", entry.Value);
+        }
+        Assert.Equal("at-secret-value", store.Get("session-raw-id")!.AccessToken);
+        Assert.True(new MemorySessionTokenStore().Encrypted);
+        // Another store over the same backend has its own random key: it cannot
+        // read the entry, and treats it as no session.
+        Assert.Null(new ProtectedSessionTokenStore(backend.Inner).Get("session-raw-id"));
+    }
+
+    [Fact]
+    public void TheRelyingPartyDefaultIsTheEncryptedMemoryStore()
+    {
+        // No tokenCache section and no key provider: the library's own store,
+        // encrypted, with the default lifetimes.
+        var store = new MemorySessionTokenStore();
+        Assert.Equal(TimeSpan.FromHours(24), store.Options.IdleTimeout);
+        Assert.Equal(TimeSpan.FromDays(30), store.Options.AbsoluteLifetime);
+        var defaults = Config.ApplyDefaults(new Dictionary<string, object?>
+        {
+            ["clientId"] = "c", ["redirectUri"] = "https://app.example/cb",
+        });
+        var section = Assert.IsType<Dictionary<string, object?>>(defaults["tokenCache"]);
+        Assert.Equal(86_400L, Convert.ToInt64(section["idleTimeoutSec"]));
+        Assert.Equal(2_592_000L, Convert.ToInt64(section["absoluteLifetimeSec"]));
+        Assert.Equal("auto", defaults["dpop"]);
+        Assert.Throws<OidcError>(() => Config.ApplyDefaults(new Dictionary<string, object?>
+        {
+            ["clientId"] = "c", ["redirectUri"] = "https://app.example/cb", ["tokenCache"] = new Dictionary<string, object?> { ["idleTimeoutSec"] = -1 },
+        }));
+    }
+
+    [Fact]
+    public void ASharedStoreWithAKeyProviderIsReadByEveryProcessAndRotates()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var index = Key(9);
+        var first = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
+        var second = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
+        first.Set("s1", Tokens("alice"));
+        Assert.Equal("at-secret-value", second.Get("s1")!.AccessToken);
+        // Rotation: k2 writes, k1 still reads.
+        var rotated = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
+        Assert.Equal("alice", rotated.Get("s1")!.Subject);
+        rotated.Set("s2", Tokens("bob"));
+        Assert.Equal("bob", rotated.Get("s2")!.Subject);
+        // A process that dropped k1 reads the old entry as no session, and deletes it.
+        var dropped = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k2"] = Key(2) }, index));
+        Assert.Null(dropped.Get("s1"));
+        Assert.Null(first.Get("s1"));
+        Assert.Equal("bob", dropped.Get("s2")!.Subject);
+    }
+
+    [Fact]
+    public void ALegacyPlaintextEntryUnderAKeyIsNoSessionAndIsDeleted()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var warnings = new List<string>();
+        var plain = new ProtectedSessionTokenStore(new Recording { }, null, null, warnings.Add);
+        Assert.False(plain.Encrypted);
+        Assert.Single(warnings);
+        Assert.Contains("key provider", warnings[0]);
+        var plainShared = new ProtectedSessionTokenStore(new Wrapper(shared), null, null, _ => { });
+        plainShared.Set("s1", Tokens("alice"));
+        Assert.Equal("alice", plainShared.Get("s1")!.Subject);
+        var keyed = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider(Key(3)));
+        Assert.Null(keyed.Get("s1"));
+        // The hashed slots differ (SHA-256 against HMAC), so put the legacy
+        // entry where the keyed store looks.
+        shared.Set(TokenCacheSlots.Session(new StaticCacheKeyProvider(Key(3)), "s1"), "{\"sub\":\"alice\",\"at\":\"x\"}");
+        Assert.Null(keyed.Get("s1"));
+        Assert.Null(shared.Get(TokenCacheSlots.Session(new StaticCacheKeyProvider(Key(3)), "s1")));
+    }
+
+    /// <summary>An application's store: not the library's memory store, so no key is invented for it.</summary>
+    sealed class Wrapper : ITokenCacheStore
+    {
+        readonly ITokenCacheStore inner;
+        public Wrapper(ITokenCacheStore inner) => this.inner = inner;
+        public string? Get(string slot) => inner.Get(slot);
+        public void Set(string slot, string entry) => inner.Set(slot, entry);
+        public void Remove(string slot) => inner.Remove(slot);
+    }
+
+    [Fact]
+    public void LifetimesAreCheckedAtReadAndZeroTurnsOneOff()
+    {
+        var idle = new ProtectedSessionTokenStore(new MemoryTokenCacheStore(), null, new TokenCacheOptions { IdleTimeout = TimeSpan.FromMilliseconds(150), TouchInterval = TimeSpan.FromHours(1) });
+        idle.Set("s", Tokens("alice"));
+        Assert.NotNull(idle.Get("s"));
+        Thread.Sleep(250);
+        Assert.Null(idle.Get("s"));
+        var absolute = new ProtectedSessionTokenStore(new MemoryTokenCacheStore(), null, new TokenCacheOptions { IdleTimeout = TimeSpan.Zero, AbsoluteLifetime = TimeSpan.FromMilliseconds(300), TouchInterval = TimeSpan.Zero });
+        absolute.Set("s", Tokens("alice"));
+        for (var i = 0; i < 2; i++)
+        {
+            Thread.Sleep(50);
+            Assert.NotNull(absolute.Get("s"));
+        }
+        Thread.Sleep(300);
+        Assert.Null(absolute.Get("s"));
+        var off = new ProtectedSessionTokenStore(new MemoryTokenCacheStore(), null, new TokenCacheOptions { IdleTimeout = TimeSpan.Zero, AbsoluteLifetime = TimeSpan.Zero });
+        var old = Tokens("alice");
+        old.CreatedAt = DateTime.UtcNow.AddYears(-1);
+        off.Set("s", old);
+        Assert.NotNull(off.Get("s"));
+    }
+
+    [Fact]
+    public void LastUsedIsWrittenBackAtMostOncePerInterval()
+    {
+        var backend = new Recording();
+        var store = new ProtectedSessionTokenStore(backend, null, new TokenCacheOptions { TouchInterval = TimeSpan.FromMinutes(1) });
+        store.Set("s", Tokens("alice"));
+        var after = backend.Writes;
+        for (var i = 0; i < 50; i++) Assert.NotNull(store.Get("s"));
+        Assert.Equal(after, backend.Writes);
+        var eager = new ProtectedSessionTokenStore(backend.Inner, null, new TokenCacheOptions { TouchInterval = TimeSpan.Zero });
+        eager.Set("t", Tokens("bob"));
+        var first = eager.Get("t")!.LastUsedAt;
+        Thread.Sleep(20);
+        Assert.True(eager.Get("t")!.LastUsedAt >= first);
+    }
+
+    [Fact]
+    public void CompareAndSetIsAgainstTheVersionRead()
+    {
+        var store = new MemorySessionTokenStore();
+        store.Set("s", Tokens("alice"));
+        var held = store.Get("s")!;
+        Assert.False(store.CompareAndSet("s", held.Version + 5, Tokens("alice", access: "x")));
+        Assert.True(store.CompareAndSet("s", held.Version, Tokens("alice", access: "new")));
+        Assert.Equal("new", store.Get("s")!.AccessToken);
+        Assert.Equal(held.Version + 1, store.Get("s")!.Version);
+        Assert.Equal(held.CreatedAt, store.Get("s")!.CreatedAt);
+        Assert.False(store.CompareAndSet("s", held.Version, null));
+        Assert.True(store.CompareAndSet("s", held.Version + 1, null));
+        Assert.Null(store.Get("s"));
+        Assert.False(store.CompareAndSet("s", held.Version + 1, Tokens("alice")));
+        Assert.Null(store.Get("s"));
+    }
+
+    [Fact]
+    public void Concurrency_two_processes_compare_and_set_one_session_and_one_wins_each_round()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var keys = new StaticCacheKeyProvider(Key(5));
+        var stores = new[] { new ProtectedSessionTokenStore(shared, keys), new ProtectedSessionTokenStore(shared, keys) };
+        stores[0].Set("s", Tokens("alice"));
+        const int Callers = 8;
+        for (var round = 0; round < 50; round++)
+        {
+            var version = stores[1].Get("s")!.Version;
+            var wins = 0;
+            using var barrier = new Barrier(Callers);
+            var threads = Enumerable.Range(0, Callers).Select(k => new Thread(() =>
+            {
+                barrier.SignalAndWait();
+                if (stores[k % 2].CompareAndSet("s", version, Tokens("alice", access: "a-" + k))) Interlocked.Increment(ref wins);
+            })).ToList();
+            threads.ForEach(t => t.Start());
+            threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
+            Assert.Equal(1, wins);
+            Assert.Equal(version + 1, stores[0].Get("s")!.Version);
+        }
+    }
+
+    [Fact]
+    public void RemoveMatchingRemovesExactlyTheNamedSessionsInEveryProcess()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var keys = new StaticCacheKeyProvider(Key(6));
+        var a = new ProtectedSessionTokenStore(shared, keys);
+        var b = new ProtectedSessionTokenStore(shared, keys);
+        a.Set("a1", Tokens("alice", "sid-a1", "Alice@Example.com"));
+        b.Set("a2", Tokens("alice", "sid-a2", "alice@example.com"));
+        a.Set("b1", Tokens("bob", "sid-b1", "bob@example.com"));
+        Assert.Equal(1, b.RemoveMatching(null, "sid-a1", null));
+        Assert.Null(a.Get("a1"));
+        Assert.NotNull(a.Get("a2"));
+        Assert.Equal(1, b.RemoveMatching(null, null, "ALICE@example.com"));
+        Assert.Null(a.Get("a2"));
+        a.Set("a3", Tokens("alice", "sid-a3"));
+        a.Set("a4", Tokens("alice", "sid-a4"));
+        Assert.Equal(2, b.RemoveMatching("alice", null, null));
+        Assert.Null(b.Get("a3"));
+        Assert.Null(b.Get("a4"));
+        Assert.Equal("bob", b.Get("b1")!.Subject);
+        Assert.Equal(0, a.RemoveMatching("nobody", "sid-none", "none@example.com"));
+        // A slot that was signed in again by someone else is not removed by a stale index entry.
+        a.Set("x", Tokens("carol", "sid-x"));
+        a.Set("x", Tokens("dave", "sid-y"));
+        Assert.Equal(0, b.RemoveMatching("carol", null, null));
+        Assert.Equal("dave", a.Get("x")!.Subject);
+    }
+
+    [Fact]
+    public void Concurrency_sessions_of_one_person_added_at_once_in_two_processes_are_all_indexed()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var keys = new StaticCacheKeyProvider(Key(10));
+        var stores = new[] { new ProtectedSessionTokenStore(shared, keys), new ProtectedSessionTokenStore(shared, keys) };
+        const int Callers = 8;
+        for (var round = 0; round < 20; round++)
+        {
+            using var barrier = new Barrier(Callers);
+            var threads = Enumerable.Range(0, Callers).Select(k => new Thread(() =>
+            {
+                barrier.SignalAndWait();
+                stores[k % 2].Set("r" + round + "-" + k, Tokens("p" + round));
+            })).ToList();
+            threads.ForEach(t => t.Start());
+            threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
+            Assert.Equal(Callers, stores[round % 2].RemoveMatching("p" + round, null, null));
+        }
+    }
+
+    [Fact]
+    public void NothingPrintsATokenOrAKey()
+    {
+        var tokens = Tokens("alice", "sid", "a@example.com");
+        Assert.DoesNotContain("secret-value", tokens.ToString());
+        var login = new RelyingParty.Login { Subject = "alice", AccessToken = "at-secret-value", IdToken = "id-secret-value", RefreshToken = "rt-secret-value", SessionId = "sess-secret-value" };
+        Assert.DoesNotContain("secret-value", login.ToString());
+        Assert.DoesNotContain("secret-value", new RelyingParty.Credentials { AccessToken = "at-secret-value" }.ToString());
+        Assert.DoesNotContain("secret-value", new RelyingParty.Transaction { State = "st-secret-value", Nonce = "n-secret-value", CodeVerifier = "cv-secret-value" }.ToString());
+        var memory = new MemoryCacheKeyProvider();
+        var key = Convert.ToHexString(memory.Current().Key);
+        Assert.DoesNotContain(key, memory.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("1111", new StaticCacheKeyProvider(Enumerable.Repeat((byte)0x11, 32).ToArray()).ToString());
+        var store = new MemorySessionTokenStore();
+        store.Set("s", tokens);
+        Assert.DoesNotContain("secret-value", store.ToString());
+        Assert.DoesNotContain("secret-value", new MemoryTokenCacheStore().ToString());
+    }
+
+}
+
+/// <summary>
+/// The relying party with the token cache: revocation on Shared Signals events through a store two
+/// relying parties share, and refresh against a removal.
+/// </summary>
+[Collection("Concurrency")]
+public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClassFixture<TransmitterFixture>
+{
+    readonly ProviderFixture fx;
+    readonly TransmitterFixture tx;
+
+    public TokenCacheRelyingPartyTests(ProviderFixture provider, TransmitterFixture transmitter)
+    {
+        fx = provider;
+        tx = transmitter;
+        tx.Stub.AcceptedToken = "cc-token";
+    }
+
+    Dictionary<string, object?> ConfigMap() => new()
+    {
+        ["metadataUrl"] = fx.State.Url + "/.well-known/openid-configuration",
+        ["clientId"] = ProviderFixture.Client,
+        ["clientSecret"] = ProviderFixture.Secret,
+        ["tokenEndpointAuthMethod"] = "client_secret_basic",
+        ["redirectUri"] = "http://127.0.0.1/callback",
+        ["scopes"] = ProviderFixture.Scopes,
+        ["allowInsecure"] = true,
+    };
+
+    static Dictionary<string, string> Callback(string url)
+    {
+        using var client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
+        using var response = client.GetAsync(url).GetAwaiter().GetResult();
+        return ProviderFixture.Form(new Uri(response.Headers.Location!.ToString()).Query.TrimStart('?'));
+    }
+
+    static RelyingParty.Login SignIn(RelyingParty rp, string user, string sessionId)
+    {
+        var request = rp.Authorize(new RelyingParty.AuthorizeOptions { LoginHint = user });
+        return rp.Complete(Callback(request.Url!), request, sessionId);
+    }
+
+    void Reset()
+    {
+        lock (fx.State)
+        {
+            fx.State.Reset();
+            fx.State.RotateRefresh = false;
+            fx.State.TokenDelayMs = 0;
+        }
+    }
+
+    (RelyingParty One, RelyingParty Two) SharedPair()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var keys = new StaticCacheKeyProvider(Enumerable.Repeat((byte)0x42, 32).ToArray());
+        var one = RelyingParty.Create(ConfigMap());
+        var two = RelyingParty.Create(ConfigMap());
+        one.SessionStore = new ProtectedSessionTokenStore(shared, keys);
+        two.SessionStore = new ProtectedSessionTokenStore(shared, keys);
+        return (one, two);
+    }
+
+    static Dictionary<string, object?> Person(string issuer, string sub) =>
+        new() { ["format"] = "iss_sub", ["iss"] = issuer, ["sub"] = sub };
+
+    [Fact]
+    public void TheDefaultRelyingPartyKeepsItsTokensEncryptedAndWorksWithEveryOptionOff()
+    {
+        Reset();
+        var rp = RelyingParty.Create(ConfigMap());
+        var store = Assert.IsType<MemorySessionTokenStore>(rp.SessionStore);
+        Assert.True(store.Encrypted);
+        var login = SignIn(rp, "plain-user", "plain-1");
+        Assert.Equal(login.AccessToken, rp.SessionAccessToken("plain-1"));
+        Assert.Equal("sid-plain-user", rp.SessionTokensFor("plain-1")!.Sid);
+        // No receiver: nothing removes the session but sign-out.
+        Assert.Equal(0, rp.RemoveSessionsOf("someone-else", null, null));
+        Assert.NotNull(rp.SessionTokensFor("plain-1"));
+        rp.RemoveSession("plain-1");
+        Assert.Null(rp.SessionTokensFor("plain-1"));
+    }
+
+    [Fact]
+    public void EachSharedSignalsEventRemovesExactlyTheNamedCachedTokensInEveryProcess()
+    {
+        Reset();
+        var (one, two) = SharedPair();
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+            .WithRelyingParty(one)
+            .WithEndOn(Array.Empty<string>())
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        var issuer = tx.Stub.BaseUrl;
+        var cases = new (string Event, Func<string, Dictionary<string, object?>> Subject, bool OneSessionOnly)[]
+        {
+            (Events.Event["sessionRevoked"], user => new() { ["format"] = "complex", ["user"] = Person(issuer, user), ["session"] = new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "sid-" + user } }, true),
+            (Events.Event["sessionRevoked"], user => Person(issuer, user), false),
+            (Events.Event["credentialChange"], user => Person(issuer, user), false),
+            (Events.Event["tokenClaimsChange"], user => Person(issuer, user), false),
+            (Events.Event["sessionsRevoked"], user => Person(issuer, user), false),
+            (Events.Event["accountDisabled"], user => Person(issuer, user), false),
+            (Events.Event["accountPurged"], user => Person(issuer, user), false),
+            (Events.Event["credentialCompromise"], user => Person(issuer, user), false),
+            (Events.Event["identifierChanged"], user => new() { ["format"] = "email", ["email"] = user + "@example.com" }, false),
+        };
+        var n = 0;
+        foreach (var (eventType, subject, oneOnly) in cases)
+        {
+            n += 1;
+            var user = "ev-" + n;
+            // Two sessions of the person (the second with the same provider
+            // session hint, so it differs only by local id), one of another
+            // person, all written by the OTHER relying party.
+            SignIn(two, user, user + "-a");
+            SignIn(two, "other-" + n, "other-" + n);
+            var second = SignIn(two, user + "x", user + "-b");
+            // Make the second session the same person with another provider session.
+            var held = two.SessionTokensFor(user + "-b")!;
+            held.Subject = user;
+            held.Email = user + "@example.com";
+            Assert.True(two.SessionStore.CompareAndSet(user + "-b", held.Version, held));
+            Assert.Equal("sid-" + user + "x", two.SessionTokensFor(user + "-b")!.Sid);
+            tx.Deliver(eventType, subject(user), null, tx.Signing);
+            receiver.PollOnce();
+            Assert.Null(two.SessionTokensFor(user + "-a"));
+            if (oneOnly) Assert.NotNull(two.SessionTokensFor(user + "-b"));
+            else Assert.Null(two.SessionTokensFor(user + "-b"));
+            Assert.NotNull(two.SessionTokensFor("other-" + n));
+            Assert.NotNull(second);
+        }
+        // An event the list does not name removes nothing.
+        SignIn(two, "kept", "kept-1");
+        tx.Deliver(Events.Event["assuranceLevelChange"], Person(issuer, "kept"), null, tx.Signing);
+        receiver.PollOnce();
+        Assert.NotNull(two.SessionTokensFor("kept-1"));
+    }
+
+    [Fact]
+    public void Concurrency_a_refresh_never_resurrects_a_session_revoked_in_another_process()
+    {
+        Reset();
+        for (var round = 0; round < 3; round++)
+        {
+            var (one, two) = SharedPair();
+            var sessionId = "race-" + round;
+            SignIn(one, "race-user-" + round, sessionId);
+            var held = one.SessionTokensFor(sessionId)!;
+            held.ExpiresAt = DateTime.UtcNow.AddSeconds(-5);
+            Assert.True(one.SessionStore.CompareAndSet(sessionId, held.Version, held));
+            lock (fx.State) fx.State.TokenDelayMs = 400;
+            var refreshing = Task.Run(() =>
+            {
+                try
+                {
+                    return one.SessionAccessToken(sessionId);
+                }
+                catch (OidcError)
+                {
+                    return null;
+                }
+            });
+            Thread.Sleep(150);
+            Assert.Equal(1, two.RemoveSessionsOf("race-user-" + round, null, null));
+            Assert.True(refreshing.Wait(TimeSpan.FromSeconds(10)));
+            lock (fx.State) fx.State.TokenDelayMs = 0;
+            Assert.Null(one.SessionTokensFor(sessionId));
+            Assert.Null(two.SessionTokensFor(sessionId));
+            Assert.Equal("session", Assert.Throws<OidcError>(() => one.SessionAccessToken(sessionId)).Code);
+        }
+    }
+
+    [Fact]
+    public void Concurrency_two_processes_refresh_one_session_and_both_keep_it()
+    {
+        Reset();
+        lock (fx.State) fx.State.RotateRefresh = true;
+        for (var round = 0; round < 5; round++)
+        {
+            var (one, two) = SharedPair();
+            var sessionId = "both-" + round;
+            SignIn(one, "both-user-" + round, sessionId);
+            var held = one.SessionTokensFor(sessionId)!;
+            held.ExpiresAt = DateTime.UtcNow.AddSeconds(-5);
+            Assert.True(one.SessionStore.CompareAndSet(sessionId, held.Version, held));
+            var parties = new[] { one, two };
+            var results = new string?[8];
+            using var barrier = new Barrier(results.Length);
+            var threads = Enumerable.Range(0, results.Length).Select(k => new Thread(() =>
+            {
+                barrier.SignalAndWait();
+                try
+                {
+                    results[k] = parties[k % 2].SessionAccessToken(sessionId);
+                }
+                catch (OidcError)
+                {
+                    results[k] = null;
+                }
+            })).ToList();
+            threads.ForEach(t => t.Start());
+            threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
+            Assert.All(results, Assert.NotNull);
+            Assert.NotNull(one.SessionTokensFor(sessionId));
+        }
+        lock (fx.State) fx.State.RotateRefresh = false;
+    }
+
+    sealed class Quiet : SignalsReceiver.Log
+    {
+        public void Info(string message) { }
+        public void Warn(string message) { }
+        public void Error(string message) { }
+    }
+}

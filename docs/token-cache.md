@@ -1,0 +1,88 @@
+<!-- SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC -->
+<!-- SPDX-License-Identifier: MIT -->
+
+# The session token cache
+
+`rp.Complete(query, request, sessionId)` keeps a sign-in's tokens (access token, refresh token, ID token, subject, provider session id, email) in `rp.SessionStore`, and `rp.SessionAccessToken(sessionId)` reads them, refreshing when needed. Nothing that was cached before is dropped. This page lists how that cache is protected and every option, with its default.
+
+**A fresh install needs nothing new.** With only the relying party's own configuration, every protection marked *on* below works without an external service, package, key or setting. Everything marked *off* is turned on by one option.
+
+## Defaults
+
+| Feature | Default | Option |
+|---|---|---|
+| Encrypted entries in the library's in-memory store | **on**: AES-256-GCM, a random 32-byte key generated when the store is built, held only in this process's memory (pinned, never exported, never logged) | none needed |
+| Hashed slot keys | **on**: HMAC-SHA-256 of the session id under the key provider's index key; SHA-256 for a store with no key provider | none |
+| Idle timeout | **on**, 24 hours | `tokenCache.idleTimeoutSec` (`0` turns it off) |
+| Absolute lifetime | **on**, 30 days | `tokenCache.absoluteLifetimeSec` (`0` turns it off) |
+| Bound of the in-memory store | 100 000 sessions, oldest dropped first at the insert | `tokenCache.maxSessions` |
+| Single-flight refresh and compare-and-set write-back | **on** in the built-in stores | none |
+| Redaction of tokens and keys in `ToString` | **on** | none |
+| Wiping of key and plaintext buffers | **on** | none |
+| Removal of cached tokens on Shared Signals events | **on once a receiver is configured** with `SignalsReceiver.New(...).WithRelyingParty(rp)`; no receiver, nothing changes | `WithRelyingParty` |
+| Key provider for a shared or persistent store | **off**: an application store without one keeps its entries unencrypted, and one warning is written | `new ProtectedSessionTokenStore(store, keys)` |
+| Process hardening (core dumps off, locked key pages) | **off** | `TokenCacheHardening.DisableCoreDumps()`, `new MemoryCacheKeyProvider(lockMemory: true)` |
+| DPoP | unchanged: `auto` (used when the provider advertises it), as before | `dpop`: `auto`, `always`, `never` |
+
+```json
+{ "tokenCache": { "idleTimeoutSec": 86400, "absoluteLifetimeSec": 2592000, "maxSessions": 100000 } }
+```
+
+## Encrypted entries
+
+Every entry is an envelope, `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: AES-256-GCM from .NET's `System.Security.Cryptography.AesGcm` (16-byte tag at the end of `ct`), a fresh 12-byte random nonce per write, both base64url. The additional authenticated data is the UTF-8 of `iya-token-cache/v1`, the store namespace (`oidc-session` or `oidc-index`), the hashed slot key and the key id, each preceded by its four-byte big-endian length, so an entry copied to another slot, namespace or key id does not open. An entry that does not decrypt or authenticate, names a key the provider no longer holds, or is a plaintext entry from before the upgrade is read as **no session** (the person signs in again) and deleted; it is never an error the application must handle.
+
+## Key providers
+
+`ICacheKeyProvider` has `Current()` (the key id and 32-byte key new entries are written with), `ById(kid)` (the key an entry was written with) and `IndexKey()` (the stable HMAC key of the slot keys).
+
+* `MemoryCacheKeyProvider` is the default of the in-memory store. What it encrypted cannot be read by another process or after a restart, which is right for memory. `Dispose()` wipes it.
+* `StaticCacheKeyProvider(currentKid, keys, indexKey)` takes keys from the application's configuration. Rotate by adding a key and naming it current: entries are written with the current key and read by their own `kid`, so the old ones stay readable until they expire. Give `indexKey` explicitly to rotate without changing slot keys (without one it is derived from the current key, so a rotation signs every session in once again).
+* `DelegateCacheKeyProvider(current, byId, indexKey)` takes three callbacks, typically over a KMS client the application owns. The library depends on no KMS.
+
+## A store shared between processes
+
+Implement `ITokenCacheStore` (`Get`, `Set`, `Remove`, and `CompareAndSet(slot, expected, next)`, ideally atomic: Redis `WATCH`/`MULTI` or a script, SQL `UPDATE … WHERE value = @expected`) over your store, and give the relying party a protected store over it:
+
+```csharp
+var keys = new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = key32 }, indexKey32);
+rp.SessionStore = new ProtectedSessionTokenStore(new MyRedisTokenCacheStore(redis), keys);
+```
+
+Without a key provider the entries stay unencrypted JSON (one warning names this option). The library depends on no store client. The default `CompareAndSet` of `ITokenCacheStore` is a get-check-set, which is **not atomic**; override it (and `AtomicCompareAndSet`) when the store can do better.
+
+An `ISessionTokenStore` of the application's own that is not a `ProtectedSessionTokenStore` still works as before, unencrypted, with one warning, except that the relying party now keys it by `TokenCacheSlots.Sha256(sessionId)` instead of the raw session id, checks its lifetimes at read, and compares-and-sets with the interface's default get-check-set. Read through `rp.SessionTokensFor(sessionId)`, which works whatever the store.
+
+**Upgrading changes slot keys**, so the sessions held in a persistent store sign in once again.
+
+## Hashed slot keys
+
+A store is never keyed by a raw session id, subject, provider session id or email: a session's slot is `base64url(HMAC-SHA-256(indexKey, sessionId))` (SHA-256 without a key provider), and the secondary indexes (by subject, by provider session, by email) are `idx.<kind>.` and the same hash of the kind and value. The index entries are themselves sealed and hold only slot keys. The relying party's own record of a sign-in for `DecideSession` is kept without its tokens, under the SHA-256 of the session id.
+
+## Removal on Shared Signals events
+
+A receiver built `WithRelyingParty(rp)` removes the cached tokens of the sessions an event names, through `rp.SessionStore`, so every process sharing that store sees it:
+
+| Event | What is removed |
+|---|---|
+| CAEP `session-revoked` | the provider session (`sid`) when the subject names one, otherwise every session of the subject |
+| CAEP `credential-change`, `token-claims-change` | every session of the subject (the next request signs in again) |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the subject (by `sub` and by email) |
+
+The receiver's other behaviour is unchanged: the sessions it tracks still end through `onEndSessions` for the events in `WithEndOn`. `SignalsReceiver.TokenRemovingEvents` is the list; `rp.RemoveSessionsOf(subject, sid, email)` does the same for an application. An application store that does not implement `ISessionTokenStore.RemoveMatching` removes nothing this way (the tracked sessions still end).
+
+## Lifetimes
+
+Each entry carries `CreatedAt` and `LastUsedAt`. Both are checked at every read, an expired entry is deleted and read as no session, and no timer runs. `LastUsedAt` is written back at most once a minute, by compare-and-set against the entry read, so reads stay cheap and a touch never overwrites a refresh. The size bound stays at the insert.
+
+## Refresh
+
+One refresh per session at a time inside a process; concurrent callers wait for its result. The refreshed tokens are written by compare-and-set against the version that was read, so a session removed while the refresh ran (sign-out, a Shared Signals event, another process) stays removed. When the provider answers `invalid_grant`, the store is read again (once more after 250 ms): if another process already rotated the refresh token, its tokens are used; otherwise the entry is deleted and the person signs in again.
+
+## Redaction and wiping
+
+`SessionTokens`, `RelyingParty.Login`, `RelyingParty.Credentials`, `RelyingParty.Transaction`, the key providers and the stores override `ToString` (and `SessionTokens` its debugger display) so no token, refresh token, state, nonce, code verifier or key is printed; no log line or error message carries one. Key arrays and the plaintext buffers of every seal and open are wiped with `CryptographicOperations.ZeroMemory`. .NET strings cannot be wiped, and tokens are strings in the public API: a token's characters stay in memory until the garbage collector reuses them.
+
+## Process hardening (opt-in)
+
+The library never changes the host process by itself. `TokenCacheHardening.DisableCoreDumps()` turns core dumps off (Linux `prctl(PR_SET_DUMPABLE, 0)` and `setrlimit(RLIMIT_CORE, 0)`; macOS `setrlimit`; nothing on Windows) and returns whether it could. `new MemoryCacheKeyProvider(lockMemory: true)` asks for the key pages to be locked in memory (`mlock`, best effort).
