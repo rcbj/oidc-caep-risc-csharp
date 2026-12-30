@@ -292,6 +292,7 @@ public sealed class SignalsReceiver
             ["maxEvents"] = maxEvents,
             ["returnImmediately"] = true,
         };
+        RetryRemovals();
         if (pendingAck.Count > 0) body["ack"] = pendingAck;
         if (pendingErrs.Count > 0) body["setErrs"] = pendingErrs;
         var answer = Call("POST", url, body);
@@ -315,11 +316,30 @@ public sealed class SignalsReceiver
             try
             {
                 Handle(jti, Convert.ToString(entry.Value) ?? "");
+                Settled(jti);
                 lock (ack) ack.Add(jti);
             }
             catch (NotHandledYet err)
             {
-                log.Warn("ssf: SET " + jti + " not handled yet, left for the next poll: " + err.Message);
+                var now = DateTime.UtcNow;
+                var within = WithinWindow(jti, now, out var first);
+                // Also past it when the SET itself is older than the window, so
+                // a jti forgotten by both bounded maps gets no fresh window.
+                if (err.Iat is { } iat && now - iat > RedeliveryWindow) within = false;
+                if (within)
+                {
+                    log.Warn("ssf: SET " + jti + " not handled yet, left for the next poll: " + err.Message);
+                    continue;
+                }
+                // Past its window: refused, and its removals retried here.
+                Settled(jti);
+                KeepForRetry(err.Retries.Select(item => item with { Cutoff = (item.Issued < first ? item.Issued : first) + RetrySkew }));
+                log.Error("ssf: SET " + jti + " refused after its removal kept failing; the removal is retried locally: " + err.Message);
+                lock (ack) errs[jti] = new Dictionary<string, object?>
+                {
+                    ["err"] = "invalid_request",
+                    ["description"] = "the receiver could not process this event",
+                };
             }
             catch (Exception err)
             {
@@ -370,6 +390,24 @@ public sealed class SignalsReceiver
         }
         var events = Map(payload.GetValueOrDefault("events"));
         if (events == null || events.Count == 0) throw new OidcError("validation", "the SET carries no events");
+        // The cut-off of a retried removal: the SET's iat, or its arrival.
+        var issued = DateTime.UtcNow;
+        DateTime? iatTime = null;
+        if (payload.GetValueOrDefault("iat") is byte or short or int or long or float or double or decimal)
+        {
+            var seconds = Convert.ToDouble(payload["iat"], System.Globalization.CultureInfo.InvariantCulture);
+            if (seconds > 0 && seconds < 253_402_300_799) issued = (iatTime = DateTimeOffset.FromUnixTimeMilliseconds((long)(seconds * 1000)).UtcDateTime).Value;
+        }
+        // Every token-removing event of the SET, so that when one fails all of
+        // them are retried (removal is idempotent).
+        var removals = new List<Retry>();
+        foreach (var entry in events)
+        {
+            if (party == null || !RevokesTokens(entry.Key)) continue;
+            var body = Map(entry.Value);
+            var id = payload.GetValueOrDefault("sub_id") ?? body?.GetValueOrDefault("subject");
+            removals.Add(new Retry(entry.Key, Events.SubjectOf(id, Convert.ToString(config["issuer"])!), endOn.Contains(entry.Key), issued));
+        }
         foreach (var entry in events)
         {
             var eventType = entry.Key;
@@ -398,41 +436,64 @@ public sealed class SignalsReceiver
                     // Not handled: the SET is neither acknowledged nor refused,
                     // so the transmitter delivers it again and the removal is
                     // tried again. Removing is idempotent.
-                    throw new NotHandledYet("removing the cached tokens for " + eventType + " failed: " + err.Message, err);
+                    throw new NotHandledYet("removing the cached tokens for " + eventType + " failed: " + err.Message, err, removals, iatTime);
                 }
             }
             if (payload.GetValueOrDefault("iat") is byte or short or int or long or float or double or decimal) signal["iat"] = payload["iat"];
             if (payload.GetValueOrDefault("txn") is string txn) signal["txn"] = txn;
             if (ends)
             {
+                // The library's own removals first, so the sessions are ended
+                // whatever the application's callback does; a callback that
+                // throws is logged, and the SET is still acknowledged.
+                var removed = new List<string>();
+                foreach (var localId in sessions)
+                {
+                    // The store first: when it fails, the session is still
+                    // tracked for the redelivery. The ones already removed
+                    // have left the index, so a redelivery would never name
+                    // them: the callback is told about them now.
+                    try
+                    {
+                        party?.RemoveSession(localId);
+                    }
+                    catch (Exception err)
+                    {
+                        if (removed.Count > 0)
+                        {
+                            signal["sessions"] = removed;
+                            try
+                            {
+                                onEnd(removed, signal);
+                            }
+                            catch (Exception thrown)
+                            {
+                                log.Error("ssf: onEndSessions threw for " + eventType + " (the sessions removed before a failure): " + thrown.Message);
+                            }
+                        }
+                        throw new NotHandledYet("ending session " + localId + " failed: " + err.Message, err, removals, iatTime);
+                    }
+                    removed.Add(localId);
+                    var gone = index.Remove(localId);
+                    if (gone != null)
+                    {
+                        try
+                        {
+                            SubjectGone(gone);
+                        }
+                        catch (Exception err)
+                        {
+                            log.Warn("ssf: Remove Subject failed: " + err.Message);
+                        }
+                    }
+                }
                 try
                 {
                     onEnd(sessions, signal);
                 }
                 catch (Exception err)
                 {
-                    log.Error("ssf: onEndSessions threw for " + eventType + " (SET " + jti + " is still acknowledged): " + err.Message);
-                    signal["ended"] = false;
-                    ends = false;
-                }
-                if (signal.GetValueOrDefault("ended") is true)
-                {
-                    foreach (var localId in sessions)
-                    {
-                        var gone = index.Remove(localId);
-                        if (gone != null)
-                        {
-                            try
-                            {
-                                SubjectGone(gone);
-                            }
-                            catch (Exception err)
-                            {
-                                log.Warn("ssf: Remove Subject failed: " + err.Message);
-                            }
-                        }
-                        party?.RemoveSession(localId);
-                    }
+                    log.Error("ssf: onEndSessions threw for " + eventType + " (the sessions are ended and SET " + jti + " is still acknowledged): " + err.Message);
                 }
             }
             var called = new List<Action<Dictionary<string, object?>>>();
@@ -478,7 +539,16 @@ public sealed class SignalsReceiver
     // nor refused.
     sealed class NotHandledYet : Exception
     {
-        public NotHandledYet(string message, Exception inner) : base(message, inner) { }
+        public NotHandledYet(string message, Exception inner, List<Retry> retries, DateTime? iat) : base(message, inner)
+        {
+            Retries = retries;
+            Iat = iat;
+        }
+
+        public List<Retry> Retries { get; }
+
+        // The SET's iat, when it carries one.
+        public DateTime? Iat { get; }
     }
 
     // A session-revoked that names the provider session removes that session
@@ -486,16 +556,160 @@ public sealed class SignalsReceiver
     // person (by subject, and by email when the event names one).
     // The sessions end (in every process sharing the store) only for an event
     // in the endOn list; for any other, only their tokens go.
-    int RemoveCachedTokens(string eventType, Dictionary<string, object?> subject, bool endSessions)
+    int RemoveCachedTokens(string eventType, Dictionary<string, object?> subject, bool endSessions, DateTime? createdAtOrBefore = null)
     {
         var person = subject.GetValueOrDefault("person") as string;
         var email = subject.GetValueOrDefault("email") as string;
         if (Events.Event["sessionRevoked"] == eventType && subject.GetValueOrDefault("idpSession") is string idp && idp.Length > 0)
         {
-            return party!.RemoveSessionsOf(null, idp, null, endSessions);
+            return party!.RemoveSessionsOf(null, idp, null, endSessions, createdAtOrBefore);
         }
         if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return 0;
-        return party!.RemoveSessionsOf(person, null, email, endSessions);
+        return party!.RemoveSessionsOf(person, null, email, endSessions, createdAtOrBefore);
+    }
+
+    // ---- When a removal keeps failing ------------------------------------
+    //
+    // A SET whose removal fails is left unacknowledged, so the transmitter
+    // delivers it again, for RedeliveryWindow from its first failure. After
+    // that it is refused (a transmitter would otherwise hold it forever), and
+    // the removal moves to a bounded local list retried at every poll, within
+    // a budget, in rotation. A retried removal ends only sessions created at
+    // or before the SET's iat (or its arrival) plus RetrySkew, so a person who
+    // signed in again after the event keeps that session.
+    internal TimeSpan RedeliveryWindow { get; set; } = TimeSpan.FromMinutes(15);
+    internal static readonly TimeSpan RetrySkew = TimeSpan.FromSeconds(60);
+    internal int FailureBound { get; set; } = 10_000;
+    internal const int RetryBound = 10_000;
+    internal const int RetryBudgetEntries = 100;
+    internal static readonly TimeSpan RetryBudgetTime = TimeSpan.FromSeconds(2);
+
+    // Issued: the SET's iat, or its arrival when it has none. The cut-off is
+    // min(Issued, the first failure's arrival) + RetrySkew.
+    internal sealed record Retry(string EventType, Dictionary<string, object?> Subject, bool EndSessions, DateTime Issued)
+    {
+        public DateTime Cutoff { get; init; } = Issued + RetrySkew;
+    }
+
+    readonly object retryGate = new();
+    // jti -> the first failure; its order, to drop the oldest at the bound;
+    // and the jtis dropped that way (a failure of one is past the window).
+    readonly Dictionary<string, DateTime> firstFailure = new(StringComparer.Ordinal);
+    readonly Queue<string> failureOrder = new();
+    readonly HashSet<string> evicted = new(StringComparer.Ordinal);
+    readonly Queue<string> evictedOrder = new();
+    readonly LinkedList<Retry> retries = new();
+    // Logged once when a poll's budget runs out; again only after the list
+    // has emptied.
+    bool budgetLogged;
+
+    internal List<Retry> RetrySnapshot()
+    {
+        lock (retryGate) return retries.ToList();
+    }
+
+    internal int RetryCount
+    {
+        get
+        {
+            lock (retryGate) return retries.Count;
+        }
+    }
+
+    // True while the SET is still within its window (leave it unacknowledged).
+    bool WithinWindow(string jti, DateTime now, out DateTime first)
+    {
+        lock (retryGate)
+        {
+            first = now;
+            if (evicted.Contains(jti)) return false;
+            if (!firstFailure.TryGetValue(jti, out first))
+            {
+                first = now;
+                firstFailure[jti] = now;
+                failureOrder.Enqueue(jti);
+                while (firstFailure.Count > FailureBound && failureOrder.TryDequeue(out var oldest))
+                {
+                    if (!firstFailure.Remove(oldest)) continue;
+                    evicted.Add(oldest);
+                    evictedOrder.Enqueue(oldest);
+                    while (evicted.Count > 10_000 && evictedOrder.TryDequeue(out var older)) evicted.Remove(older);
+                }
+                return true;
+            }
+            return now - first < RedeliveryWindow;
+        }
+    }
+
+    void Settled(string jti)
+    {
+        lock (retryGate)
+        {
+            // Its queue item stays and is skipped when it comes up.
+            firstFailure.Remove(jti);
+            evicted.Remove(jti);
+        }
+    }
+
+    internal void KeepForRetry(IEnumerable<Retry> items)
+    {
+        var dropped = 0;
+        lock (retryGate)
+        {
+            foreach (var item in items)
+            {
+                retries.AddLast(item);
+                while (retries.Count > RetryBound)
+                {
+                    retries.RemoveFirst();
+                    dropped++;
+                }
+            }
+        }
+        if (dropped > 0) log.Error("ssf: the local retry list is full; dropped the oldest " + dropped + " removal(s)");
+    }
+
+    // At each poll: at most RetryBudgetEntries removals or RetryBudgetTime,
+    // from the front; a failure goes to the back, so every entry has its turn.
+    void RetryRemovals()
+    {
+        if (party == null) return;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        for (var done = 0; ; done++)
+        {
+            if (done >= RetryBudgetEntries || started.Elapsed >= RetryBudgetTime)
+            {
+                bool first;
+                lock (retryGate)
+                {
+                    first = retries.Count > 0 && !budgetLogged;
+                    if (first) budgetLogged = true;
+                }
+                if (first) log.Warn("ssf: the retry budget of a poll ran out with removals still waiting; the rest are tried at the next polls");
+                return;
+            }
+            Retry? item;
+            lock (retryGate)
+            {
+                if (retries.First == null)
+                {
+                    budgetLogged = false;
+                    return;
+                }
+                item = retries.First.Value;
+                retries.RemoveFirst();
+            }
+            try
+            {
+                RemoveCachedTokens(item.EventType, item.Subject, item.EndSessions, item.Cutoff);
+            }
+            catch (Exception)
+            {
+                // Quiet: the refusal and the budget line already said so;
+                // it goes to the back, so every entry has its turn.
+                lock (retryGate) retries.AddLast(item);
+            }
+        }
     }
 
     List<string> SessionsFor(string eventType, Dictionary<string, object?> subject)

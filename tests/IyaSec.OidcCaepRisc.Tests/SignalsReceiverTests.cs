@@ -179,13 +179,16 @@ public sealed class TransmitterFixture : IDisposable
         return h + "." + p + "." + Codec.B64UrlEncode(signature);
     }
 
-    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key)
+    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key) =>
+        Deliver(eventType, subId, extra, key, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+
+    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key, long iat)
     {
         var jti = Guid.NewGuid().ToString();
         var payload = new Dictionary<string, object?>
         {
             ["iss"] = Stub.BaseUrl, ["aud"] = "my-app", ["jti"] = jti,
-            ["iat"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ["sub_id"] = subId,
+            ["iat"] = iat, ["sub_id"] = subId,
         };
         var body = new Dictionary<string, object?> { ["event_timestamp"] = 1 };
         if (extra != null) foreach (var entry in extra) body[entry.Key] = entry.Value;

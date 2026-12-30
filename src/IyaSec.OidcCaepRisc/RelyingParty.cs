@@ -598,9 +598,16 @@ public sealed class RelyingParty
     /// removes nothing here (the receiver still removes the sessions it tracks). Returns the
     /// number found.
     /// </summary>
-    public int RemoveSessionsOf(string? subject, string? providerSession, string? email, bool endSessions = true)
+    public int RemoveSessionsOf(string? subject, string? providerSession, string? email, bool endSessions = true) =>
+        RemoveSessionsOf(subject, providerSession, email, endSessions, null);
+
+    /// <summary>
+    /// As <see cref="RemoveSessionsOf(string?, string?, string?, bool)"/>, but only sessions created
+    /// at or before <paramref name="createdAtOrBefore"/> (an unknown creation time counts as covered).
+    /// </summary>
+    public int RemoveSessionsOf(string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
     {
-        if (!endSessions) return store.RemoveMatching(subject, providerSession, email, false);
+        if (!endSessions) return store.RemoveMatching(subject, providerSession, email, false, createdAtOrBefore);
         // This process's own record of those sign-ins (DecideSession's) goes
         // too; another process's denies once the store's entry is gone.
         foreach (var entry in logins)
@@ -610,10 +617,14 @@ public sealed class RelyingParty
                 (!string.IsNullOrEmpty(providerSession) && login.Sid == providerSession) ||
                 (!string.IsNullOrEmpty(email) && string.Equals(login.Email, email, StringComparison.OrdinalIgnoreCase)))
             {
+                // With a cut-off, a cached sign-in is decided by the store's
+                // entry (DecideSession denies once it is gone); one the cache
+                // does not hold has no creation time, and is covered.
+                if (createdAtOrBefore != null && entry.Value.Cached) continue;
                 logins.TryRemove(entry.Key, out _);
             }
         }
-        return store.RemoveMatching(subject, providerSession, email, true);
+        return store.RemoveMatching(subject, providerSession, email, true, createdAtOrBefore);
     }
 
     static TokenCacheOptions CacheOptionsOf(IReadOnlyDictionary<string, object?> config)

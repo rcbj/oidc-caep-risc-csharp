@@ -184,6 +184,15 @@ public interface ISessionTokenStore
     /// The default cannot find sessions that way and finds none.
     /// </summary>
     int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions = true) => 0;
+
+    /// <summary>
+    /// As <see cref="RemoveMatching(string?, string?, string?, bool)"/>, but only sessions created at
+    /// or before <paramref name="createdAtOrBefore"/> (a session whose creation time is unknown
+    /// counts as covered): what a retried removal uses, so a sign-in after the event survives it.
+    /// The default ignores the time, which removes more, never less.
+    /// </summary>
+    int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore) =>
+        RemoveMatching(subject, providerSession, email, endSessions);
 }
 
 /// <summary>
@@ -361,7 +370,11 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     /// When a session cannot be removed (the store keeps changing under it, or an index cannot be
     /// read) this throws, and the caller should treat the event as not handled.
     /// </remarks>
-    public int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions = true)
+    public int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions = true) =>
+        RemoveMatching(subject, providerSession, email, endSessions, null);
+
+    /// <inheritdoc />
+    public int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
     {
         var slots = new Dictionary<string, List<(string Kind, string Value)>>(StringComparer.Ordinal);
         void Listed(string kind, string value)
@@ -372,19 +385,45 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
                 from.Add((kind, value));
             }
         }
-        if (!string.IsNullOrEmpty(subject)) Listed("sub", subject);
-        if (!string.IsNullOrEmpty(providerSession)) Listed("sid", providerSession);
-        if (!string.IsNullOrEmpty(email)) Listed("email", email.ToLowerInvariant());
+        // A pass goes on past what it cannot do (an index it cannot read, a
+        // session the store keeps changing under it) and throws once at the
+        // end, so one bad entry does not leave the others in place.
+        Exception? failed = null;
+        void Try(Action step)
+        {
+            try
+            {
+                step();
+            }
+            catch (Exception err)
+            {
+                failed ??= err;
+            }
+        }
+        if (!string.IsNullOrEmpty(subject)) Try(() => Listed("sub", subject));
+        if (!string.IsNullOrEmpty(providerSession)) Try(() => Listed("sid", providerSession));
+        if (!string.IsNullOrEmpty(email)) Try(() => Listed("email", email.ToLowerInvariant()));
         var found = 0;
         foreach (var (slot, from) in slots)
         {
-            var outcome = RemoveListed(slot, subject, providerSession, email, endSessions);
+            Listing outcome;
+            try
+            {
+                outcome = RemoveListed(slot, subject, providerSession, email, endSessions, createdAtOrBefore);
+            }
+            catch (Exception err)
+            {
+                failed ??= err;
+                continue;
+            }
+            if (outcome == Listing.Kept) continue;
             if (outcome == Listing.Ended || outcome == Listing.Stripped) found += 1;
             if (outcome == Listing.Stripped) continue;
             // Gone (ended, stale or never written): out of the lists it was
             // found in. A failure here leaves a stale listing, which is harmless.
             foreach (var (kind, value) in from) TryUpdateIndex(kind, value, list => list.Remove(slot));
         }
+        if (failed != null) throw new InvalidOperationException("token cache: not every session named could be removed (" + found + " were): " + failed.Message, failed);
         return found;
     }
 
@@ -394,9 +433,11 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         Stale,
         Ended,
         Stripped,
+        // Matches, and was created after the cut-off: stays, and stays listed.
+        Kept,
     }
 
-    Listing RemoveListed(string slot, string? subject, string? providerSession, string? email, bool endSessions)
+    Listing RemoveListed(string slot, string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
     {
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
@@ -419,6 +460,9 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
                 // and its own listings hold.
                 return Listing.Stale;
             }
+            // A creation time is the sign-in's, kept through refreshes and
+            // sealed in the record; an unknown one is covered.
+            if (createdAtOrBefore != null && tokens.CreatedAt != default && tokens.CreatedAt > createdAtOrBefore.Value) return Listing.Kept;
             if (endSessions)
             {
                 // A write-back or a touch between the read and here makes
