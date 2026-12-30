@@ -164,7 +164,7 @@ public class TokenCacheTests
         a.Set("r", Tokens("rita"));
         Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("rita", null, null));
         a.Set("r", Tokens("rita", "sid-r2"));
-        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("rita", null, null, true, cutoff));
+        Assert.Equal(0, b.RemoveMatching("rita", null, null, true, cutoff));
         Assert.NotNull(a.Get("r"));
         // What stays is the session's listings under its provider session and
         // address, which a removal by them would skip as stale.
@@ -177,6 +177,49 @@ public class TokenCacheTests
         Assert.Equal(1, a.RemoveMatching("carol", null, null));
         Assert.Null(a.Get("t"));
         Assert.Null(b.Get("u"));
+    }
+
+    [Fact]
+    public void PastTheWindowASignInTheFirstFailureDidNotListIsKept()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var index = Key(9);
+        var a = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
+        var b = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
+        a.Set("old", Tokens("nina"));
+        // The first failure reads nina's list: it holds "old".
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("nina", null, null));
+        // A sign-in after it is on the list, but was not on it then.
+        a.Set("new", Tokens("nina"));
+        Assert.Equal(1, b.RemoveMatching("nina", null, null, true, DateTime.UtcNow.AddMinutes(1)));
+        Assert.Null(a.Get("old"));
+        Assert.NotNull(a.Get("new"));
+    }
+
+    [Fact]
+    public void PastTheWindowAListTheFirstFailureCouldNotReadIsCapturedByTheFirstPassThatReadsIt()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var index = Key(9);
+        var a = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
+        var lacksIndex = 1;
+        var held = new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index);
+        var keys = new DelegateCacheKeyProvider(held.Current, held.ById, () =>
+        {
+            if (Volatile.Read(ref lacksIndex) == 1) throw new TimeoutException("the key service is down");
+            return held.IndexKey();
+        });
+        a.Set("ola", Tokens("olga"));
+        var b = new ProtectedSessionTokenStore(shared, keys);
+        var cutoff = DateTime.UtcNow.AddMinutes(1);
+        // Nothing could be read: nothing is captured, and the retry stays pending.
+        Assert.ThrowsAny<Exception>(() => b.RemoveMatching("olga", null, null));
+        Assert.ThrowsAny<Exception>(() => b.RemoveMatching("olga", null, null, true, cutoff));
+        Assert.NotNull(a.Get("ola"));
+        // The first pass that reads the list captures it.
+        Volatile.Write(ref lacksIndex, 0);
+        Assert.Equal(1, b.RemoveMatching("olga", null, null, true, cutoff));
+        Assert.Null(a.Get("ola"));
     }
 
     [Fact]
@@ -966,6 +1009,51 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         var last = Assert.Single(told);
         Assert.Equal(new[] { "window-1" }, last.Ids);
         Assert.Equal(true, last.Signal["retried"]);
+    }
+
+    [Fact]
+    public void ARetryPastItsDeadlineIsDroppedAndLoggedOnce()
+    {
+        Reset();
+        var shared = new TokenCacheTests.Failing();
+        var keys = new StaticCacheKeyProvider(Enumerable.Repeat((byte)0x46, 32).ToArray());
+        var rp = RelyingParty.Create(ConfigMap());
+        rp.SessionStore = new ProtectedSessionTokenStore(shared, keys);
+        var warned = new Warnings();
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+            .WithRelyingParty(rp)
+            .WithEndOn(SignalsReceiver.TokenRemovingEvents)
+            .WithPollIntervalMs(60_000)
+            .WithLog(warned)
+            .Build();
+        receiver.RedeliveryWindow = TimeSpan.Zero;
+        receiver.RetryDeadline = TimeSpan.Zero;
+        receiver.Start();
+        receiver.Stop();
+        SignIn(rp, "deadline-user", "deadline-1");
+        shared.FailRemovals = true;
+        var jti = tx.Deliver(Events.Event["accountDisabled"], Person(tx.Stub.BaseUrl, "deadline-user"), null, tx.Signing);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        receiver.PollOnce();
+        lock (tx.Stub) Assert.True(tx.Stub.Errs.ContainsKey(jti));
+        // Past its deadline the retry goes, with one line.
+        Thread.Sleep(5);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        Assert.Equal(0, receiver.RetryCount);
+        lock (warned) Assert.Single(warned.Lines, line => line.Contains("was dropped after"));
+    }
+
+    sealed class Warnings : SignalsReceiver.Log
+    {
+        public readonly List<string> Lines = new();
+        public void Info(string message) { }
+        public void Warn(string message)
+        {
+            lock (this) Lines.Add(message);
+        }
+        public void Error(string message) { }
     }
 
     [Fact]

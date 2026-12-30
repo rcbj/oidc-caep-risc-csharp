@@ -393,14 +393,21 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     public int RemoveMatching(string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
     {
         var slots = new Dictionary<string, List<(string Kind, string Value)>>(StringComparer.Ordinal);
+        // The lists read in this pass, and the capture each had before it
+        // (null: none yet).
+        var read = new Dictionary<string, Dictionary<string, long>?>(StringComparer.Ordinal);
         void Listed(string kind, string value)
         {
-            foreach (var slot in ReadListed(kind, value))
+            var listed = ReadListed(kind, value);
+            read[ListKey(kind, value)] = CaptureOf(ListKey(kind, value));
+            foreach (var slot in listed)
             {
                 if (!slots.TryGetValue(slot, out var from)) slots[slot] = from = new List<(string, string)>();
                 from.Add((kind, value));
             }
         }
+        // The entries this pass could not open, with their markers.
+        var unreadable = new Dictionary<string, long>(StringComparer.Ordinal);
         // A pass goes on past what it cannot do (an index it cannot read, a
         // session the store keeps changing under it) and throws once at the
         // end, so one bad entry does not leave the others in place.
@@ -425,7 +432,8 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             Listing outcome;
             try
             {
-                outcome = RemoveListed(slot, subject, providerSession, email, endSessions, createdAtOrBefore);
+                outcome = RemoveListed(slot, subject, providerSession, email, endSessions, createdAtOrBefore,
+                    marker => Unreadable(slot, marker, from, read, unreadable, createdAtOrBefore != null));
             }
             catch (Exception err)
             {
@@ -439,38 +447,84 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             // found in. A failure here leaves a stale listing, which is harmless.
             foreach (var (kind, value) in from) TryUpdateIndex(kind, value, list => list.Remove(slot));
         }
-        if (failed != null) throw new InvalidOperationException("token cache: not every session named could be removed (" + found + " were): " + failed.Message, failed);
+        if (failed != null)
+        {
+            // The first failure captures every list it read: the entries on it
+            // this process could not open, with their markers. A list that
+            // could not be read is not captured; the first pass that reads it
+            // captures it.
+            foreach (var (list, before) in read)
+            {
+                if (before != null) continue;
+                var entries = new Dictionary<string, long>(StringComparer.Ordinal);
+                foreach (var (slot, marker) in unreadable)
+                {
+                    if (slots.TryGetValue(slot, out var from) && from.Any(f => ListKey(f.Kind, f.Value) == list)) entries[slot] = marker;
+                }
+                Capture(list, entries);
+            }
+            throw new InvalidOperationException("token cache: not every session named could be removed (" + found + " were): " + failed.Message, failed);
+        }
+        foreach (var list in read.Keys) ForgetCapture(list);
         return found;
+    }
+
+    // What to do with an entry this process cannot open: true to delete it
+    // (by compare-and-set), false to keep it as a newer sign-in, null to fail.
+    // Within the window it always fails. Past it (a retry, with a cut-off), it
+    // is deleted when a capture taken before this pass holds it with the same
+    // marker, or when this pass is the first to read one of its lists (that
+    // listing is the capture); a list captured without it, or with another
+    // marker, means a newer sign-in, which is kept. No marker: it fails.
+    static bool? Unreadable(string slot, long marker, List<(string Kind, string Value)> from,
+        Dictionary<string, Dictionary<string, long>?> read, Dictionary<string, long> unreadable, bool pastWindow)
+    {
+        if (marker != 0) unreadable[slot] = marker;
+        if (!pastWindow || marker == 0) return null;
+        var capturedEverywhere = true;
+        foreach (var (kind, value) in from)
+        {
+            var before = read.GetValueOrDefault(ListKey(kind, value));
+            if (before == null)
+            {
+                capturedEverywhere = false;
+                continue;
+            }
+            if (before.TryGetValue(slot, out var seen) && seen == marker) return true;
+        }
+        return capturedEverywhere ? false : true;
     }
 
     readonly Action<string>? warnLog;
 
-    // The entries a removal could not open (a key this process lacks), by
-    // slot, with the sign-in marker seen at that first failure; bounded, the
-    // oldest forgotten first.
-    readonly Dictionary<string, long> captured = new(StringComparer.Ordinal);
-    readonly Queue<string> capturedOrder = new();
-    const int CapturedBound = 10_000;
+    // The captures of the first failure, by list (the kind and value an event
+    // named): the entries on it this process could not open, with their
+    // sign-in markers. A list present was read; bounded, the oldest first.
+    readonly Dictionary<string, Dictionary<string, long>> captures = new(StringComparer.Ordinal);
+    readonly Queue<string> captureOrder = new();
+    internal static int CaptureBound = 10_000;
 
-    void Capture(string slot, long generation)
+    static string ListKey(string kind, string value) => kind + "\u0000" + TokenCacheSlots.Sha256(value);
+
+    void Capture(string list, Dictionary<string, long> entries)
     {
-        lock (captured)
+        lock (captures)
         {
-            if (captured.ContainsKey(slot)) return;
-            captured[slot] = generation;
-            capturedOrder.Enqueue(slot);
-            while (captured.Count > CapturedBound && capturedOrder.TryDequeue(out var oldest)) captured.Remove(oldest);
+            if (captures.ContainsKey(list)) return;
+            captures[list] = entries;
+            captureOrder.Enqueue(list);
+            while (captures.Count > CaptureBound && captureOrder.TryDequeue(out var oldest)) captures.Remove(oldest);
         }
     }
 
-    long? CapturedAt(string slot)
+    Dictionary<string, long>? CaptureOf(string list)
     {
-        lock (captured) return captured.TryGetValue(slot, out var generation) ? generation : null;
+        lock (captures) return captures.TryGetValue(list, out var entries) ? new Dictionary<string, long>(entries, StringComparer.Ordinal) : null;
     }
 
-    void ForgetCaptured(string slot)
+    void ForgetCapture(string list)
     {
-        lock (captured) captured.Remove(slot);
+        lock (captures) captures.Remove(list);
     }
 
     // The sign-in marker kept beside an entry, sealed under the index seal
@@ -513,7 +567,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         Kept,
     }
 
-    Listing RemoveListed(string slot, string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
+    Listing RemoveListed(string slot, string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore, Func<long, bool?> unreadable)
     {
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
@@ -530,22 +584,14 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             if (opened != TokenCacheOpen.Opened || tokens == null)
             {
                 // Under a key this process lacks (a rotation in progress).
-                // Within the redelivery window it is never deleted: the pass
-                // records the entry's sign-in marker and fails, so the event
-                // is delivered again. Past the window (a retry, which carries
-                // a cut-off) it is deleted, by compare-and-set, only when it
-                // still carries the marker recorded at that first failure: a
-                // touch or a re-seal keeps the marker, a newer sign-in does
-                // not, and a newer sign-in is kept.
-                var marker = Marker(slot);
-                if (createdAtOrBefore == null)
-                {
-                    if (marker != 0) Capture(slot, marker);
-                    throw new InvalidOperationException("token cache: a session named by the event is under a key this process does not hold yet");
-                }
-                if (marker == 0 || CapturedAt(slot) != marker) throw new InvalidOperationException("token cache: a session named by the event is under a key this process does not hold yet, and is not the sign-in the event named");
+                // Never deleted within the redelivery window (the pass fails
+                // and the event comes back); past it, by the capture of the
+                // first failure (Unreadable, above). The marker is the
+                // sign-in's: a touch or a re-seal keeps it.
+                var decision = unreadable(Marker(slot));
+                if (decision == null) throw new InvalidOperationException("token cache: a session named by the event is under a key this process does not hold yet");
+                if (decision == false) return Listing.Kept;
                 if (!backend.CompareAndSet(slot, raw, null)) continue;
-                ForgetCaptured(slot);
                 DropMarker(slot);
                 return Listing.Ended;
             }

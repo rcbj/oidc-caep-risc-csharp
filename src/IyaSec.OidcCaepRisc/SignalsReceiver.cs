@@ -589,7 +589,14 @@ public sealed class SignalsReceiver
     internal sealed record Retry(string EventType, Dictionary<string, object?> Subject, bool EndSessions, DateTime Issued)
     {
         public DateTime Cutoff { get; init; } = Issued + RetrySkew;
+        // Past it the retry is dropped, with one log line: an entry this
+        // process still cannot open after so long is left to its lifetime.
+        // Set when it joins the retry list.
+        public DateTime Deadline { get; init; } = DateTime.MaxValue;
     }
+
+    // How long a removal is retried after it was refused (one day).
+    internal TimeSpan RetryDeadline { get; set; } = TimeSpan.FromDays(1);
 
     readonly object retryGate = new();
     // jti -> the first failure; its order, to drop the oldest at the bound;
@@ -662,7 +669,7 @@ public sealed class SignalsReceiver
         {
             foreach (var item in items)
             {
-                retries.AddLast(item);
+                retries.AddLast(item.Deadline == DateTime.MaxValue ? item with { Deadline = DateTime.UtcNow + RetryDeadline } : item);
                 while (retries.Count > RetryBound)
                 {
                     retries.RemoveFirst();
@@ -744,6 +751,11 @@ public sealed class SignalsReceiver
                 }
                 item = retries.First.Value;
                 retries.RemoveFirst();
+            }
+            if (DateTime.UtcNow > item.Deadline)
+            {
+                log.Warn("ssf: a removal for a " + item.EventType + " event was dropped after " + RetryDeadline + " of retries; a session this process cannot read is left to its lifetime");
+                continue;
             }
             try
             {
