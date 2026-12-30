@@ -343,7 +343,7 @@ public sealed class ProviderFixture : IDisposable
         {
             ["iss"] = State.Url, ["sub"] = row["sub"], ["aud"] = State.Aud,
             ["exp"] = State.Exp ?? now + 300, ["iat"] = State.Iat ?? State.Exp ?? now, ["nonce"] = row["nonce"],
-            ["email"] = row["email"], ["name"] = "Demo User", ["preferred_username"] = row["sub"], ["sid"] = row["sid"],
+            ["email"] = row["email"], ["email_verified"] = !State.EmailUnverified, ["name"] = "Demo User", ["preferred_username"] = row["sub"], ["sid"] = row["sid"],
             ["at_hash"] = State.BadAtHash ? "aaaa" : IdToken.HashClaim(access, State.IdAlg),
         };
         if (State.NoAtHash) payload.Remove("at_hash");
@@ -484,6 +484,8 @@ public sealed class ProviderFixture : IDisposable
         public int TokenCalls;
         // A refresh token is good once (rotation), as at most providers.
         public bool RotateRefresh;
+        // The ID Token says email_verified: false.
+        public bool EmailUnverified;
         public readonly Queue<string> Users = new();
         public readonly Dictionary<string, object?> UserInfoExtra = new();
         public readonly Dictionary<string, object?> IdTokenExtra = new();
@@ -509,6 +511,7 @@ public sealed class ProviderFixture : IDisposable
 
         public void Reset()
         {
+            EmailUnverified = false;
             Par = false; Corrupt = false; Aud = Client; Exp = null; BadAtHash = false;
             Encrypt = null; UserInfoJwt = false;
             RequirePar = false; DpopAlgs = null; IdAlgs = null; IdAlg = "RS256"; Typ = "JWT"; NoAtHash = false;

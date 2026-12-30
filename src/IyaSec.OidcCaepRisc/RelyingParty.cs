@@ -577,12 +577,44 @@ public sealed class RelyingParty
     }
 
     /// <summary>Forgets a session's tokens and the sign-in <see cref="DecideSession"/> reads.</summary>
+    /// <remarks>
+    /// Never throws: a store or key-provider failure is logged, and the sign-in this process
+    /// decides on is forgotten whatever happens (a sign-out never fails on a key problem).
+    /// </remarks>
     public void RemoveSession(string sessionId)
     {
         lock (SessionGate(sessionId))
         {
-            store.Remove(Slot(sessionId));
-            ForgetLogin(sessionId);
+            try
+            {
+                store.Remove(Slot(sessionId));
+            }
+            catch (Exception err)
+            {
+                Console.Error.WriteLine("token cache: removing a signed-out session from the store failed: " + err.Message);
+            }
+            finally
+            {
+                ForgetLogin(sessionId);
+            }
+        }
+    }
+
+    // Ends a session an event named: as RemoveSession, but a store failure is
+    // thrown, so the event is not acknowledged and comes back. The sign-in in
+    // this process is forgotten either way.
+    internal void EndSession(string sessionId)
+    {
+        lock (SessionGate(sessionId))
+        {
+            try
+            {
+                store.Remove(Slot(sessionId));
+            }
+            finally
+            {
+                ForgetLogin(sessionId);
+            }
         }
     }
 
@@ -1087,10 +1119,16 @@ public sealed class RelyingParty
         return login;
     }
 
+    // The address is kept (and so indexed for an event naming it) only when
+    // the provider says it is verified: an unverified address could name
+    // someone else's sessions.
+    internal static string? VerifiedEmail(Login login) =>
+        login.Claims?.GetValueOrDefault("email_verified") is true or "true" ? login.Email : null;
+
     static SessionTokens Held(Login login) => new()
     {
         Sid = login.Sid,
-        Email = login.Email,
+        Email = VerifiedEmail(login),
         Subject = login.Subject,
         AccessToken = login.AccessToken,
         TokenType = login.TokenType,

@@ -42,6 +42,13 @@ public sealed class SessionIndex
         }
         var stored = new Dictionary<string, object?>();
         foreach (var entry in session) stored[entry.Key] = entry.Value;
+        // The sign-in time: when first tracked, kept when tracked again.
+        if (stored.GetValueOrDefault("created_at") is not DateTime)
+        {
+            if (existing?.GetValueOrDefault("created_at") is DateTime kept) stored["created_at"] = kept;
+            else if (existing == null) stored["created_at"] = DateTime.UtcNow;
+            else stored.Remove("created_at");
+        }
         if (stored.GetValueOrDefault("email") is string email) stored["email"] = email.ToLowerInvariant();
         sessions[localId] = stored;
         return previous;
@@ -107,6 +114,35 @@ public sealed class SessionIndex
 
     public List<string> ByIdpSession(string idpSession) => Find(session => idpSession.Equals(session.GetValueOrDefault("idp_session")));
 
+    /// <summary>
+    /// Every session of the people who own this provider session's sessions; the provider
+    /// session's own sessions when none has a known owner.
+    /// </summary>
+    internal List<string> ByOwnersOfIdpSession(string idpSession)
+    {
+        lock (gate)
+        {
+            var named = FindHeld(session => idpSession.Equals(session.GetValueOrDefault("idp_session")));
+            var owners = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var localId in named)
+            {
+                if (sessions.TryGetValue(localId, out var held) && held.GetValueOrDefault("person") is string person && person.Length > 0) owners.Add(person);
+            }
+            if (owners.Count == 0) return named;
+            return FindHeld(session => session.GetValueOrDefault("person") is string person && owners.Contains(person));
+        }
+    }
+
+    /// <summary>When the local session was first tracked (its sign-in), or null when unknown.</summary>
+    internal DateTime? CreatedAt(string localId)
+    {
+        lock (gate)
+        {
+            if (!sessions.TryGetValue(localId, out var held) || held.GetValueOrDefault("created_at") is not DateTime created) return null;
+            return created;
+        }
+    }
+
     public static Dictionary<string, object?> TrackedFromLogin(string localId, RelyingParty.Login login, DateTime? expiresAt)
     {
         var session = new Dictionary<string, object?>
@@ -114,7 +150,7 @@ public sealed class SessionIndex
             ["local_id"] = localId,
             ["person"] = login.Subject,
         };
-        if (login.Email != null) session["email"] = login.Email;
+        if (RelyingParty.VerifiedEmail(login) is string email) session["email"] = email;
         if (login.Sid != null) session["idp_session"] = login.Sid;
         if (expiresAt != null) session["expires_at"] = expiresAt;
         return session;

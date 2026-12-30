@@ -133,7 +133,8 @@ public class TokenCacheTests
         var shared = new MemoryTokenCacheStore();
         var index = Key(9);
         // A has rotated to k2; B has not been given k2 yet.
-        var a = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
+        var aKeys = new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index);
+        var a = new ProtectedSessionTokenStore(shared, aKeys);
         var b = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
         a.Set("s", Tokens("alice", "sid-a", "alice@example.com"));
         var count = shared.Count;
@@ -141,17 +142,39 @@ public class TokenCacheTests
         Assert.Null(b.Get("s"));
         Assert.Equal(count, shared.Count);
         Assert.Equal("alice", a.Get("s")!.Subject);
-        // A revocation B receives ends it all the same: the slot is listed
-        // under alice in an index that authenticated, so it goes unopened.
-        Assert.Equal(1, b.RemoveMatching("alice", null, null));
+        // Within the redelivery window a revocation B receives fails, every
+        // time (the event is delivered again), and deletes nothing.
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("alice", null, null));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("alice", null, null));
+        Assert.NotNull(a.Get("s"));
+        // A refresh in A changes the bytes, not the sign-in marker.
+        var cutoff = DateTime.UtcNow.AddMinutes(1);
+        var held = a.Get("s")!;
+        var before = shared.Get(TokenCacheSlots.Session(aKeys, "s"));
+        var refreshed = held.Copy();
+        refreshed.AccessToken = "at-refreshed";
+        Assert.True(a.CompareAndSet("s", held.Version, refreshed));
+        Assert.NotEqual(before, shared.Get(TokenCacheSlots.Session(aKeys, "s")));
+        // Past the window, the retry deletes it unopened: it still carries the
+        // marker recorded at the first failure.
+        Assert.Equal(1, b.RemoveMatching("alice", null, null, true, cutoff));
         Assert.Null(a.Get("s"));
+        // A newer sign-in under the same slot carries a new marker: kept, and
+        // the retry keeps failing until it opens here.
+        a.Set("r", Tokens("rita"));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("rita", null, null));
+        a.Set("r", Tokens("rita", "sid-r2"));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("rita", null, null, true, cutoff));
+        Assert.NotNull(a.Get("r"));
         // What stays is the session's listings under its provider session and
         // address, which a removal by them would skip as stale.
         Assert.Equal(0, a.RemoveMatching(null, "sid-a", "alice@example.com"));
         // Both processes list into the same indexes, whichever key they write with.
         a.Set("t", Tokens("carol"));
         b.Set("u", Tokens("carol"));
-        Assert.Equal(2, a.RemoveMatching("carol", null, null));
+        // B ends the one it can read, and fails for the other.
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("carol", null, null));
+        Assert.Equal(1, a.RemoveMatching("carol", null, null));
         Assert.Null(a.Get("t"));
         Assert.Null(b.Get("u"));
     }
@@ -537,6 +560,60 @@ public class TokenCacheTests
     }
 
     [Fact]
+    public void AnEntryNotAuthenticUnderAHeldKeyIsDeletedByARemoval()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var keys = new StaticCacheKeyProvider(Key(32));
+        var store = new ProtectedSessionTokenStore(shared, keys);
+        store.Set("bad", Tokens("bea"));
+        var slot = TokenCacheSlots.Session(keys, "bad");
+        var raw = shared.Get(slot)!;
+        var ct = System.Text.Json.JsonDocument.Parse(raw).RootElement.GetProperty("ct").GetString()!;
+        var flipped = (ct[0] == 'A' ? "B" : "A") + ct[1..];
+        shared.Set(slot, raw.Replace(ct, flipped));
+        Assert.Equal(1, store.RemoveMatching("bea", null, null));
+        Assert.Null(shared.Get(slot));
+    }
+
+    [Fact]
+    public void OnlyASubjectsListIsCappedAndAnEvictionIsLogged()
+    {
+        var lines = new List<string>();
+        var store = new ProtectedSessionTokenStore(new MemoryTokenCacheStore(), new StaticCacheKeyProvider(Key(33)),
+            new TokenCacheOptions { MaxSessionsPerSubject = 2 }, line => lines.Add(line));
+        // Five people sharing an address and a provider session: none ended.
+        for (var i = 0; i < 5; i++) store.Set("shared-" + i, Tokens("person-" + i, "sid-shared", "team@example.com"));
+        for (var i = 0; i < 5; i++) Assert.NotNull(store.Get("shared-" + i));
+        Assert.DoesNotContain(lines, line => line.Contains("maxSessionsPerSubject", StringComparison.Ordinal));
+        // One subject past its cap: its oldest ends, with a log line.
+        for (var i = 0; i < 3; i++) store.Set("mine-" + i, Tokens("me"));
+        Assert.Null(store.Get("mine-0"));
+        Assert.Contains(lines, line => line.Contains("maxSessionsPerSubject", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AnUnknownCreationTimeStaysUnknownThroughARefresh()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var keys = new StaticCacheKeyProvider(Key(34));
+        var store = new ProtectedSessionTokenStore(shared, keys);
+        store.Set("old", Tokens("ola"));
+        var slot = TokenCacheSlots.Session(keys, "old");
+        var json = System.Text.Json.Nodes.JsonNode.Parse(store.Get("old")!.ToJson())!.AsObject();
+        json.Remove("createdAt");
+        shared.Set(slot, TokenCacheEnvelope.Seal(keys, "oidc-session", slot, Encoding.UTF8.GetBytes(json.ToJsonString())));
+        var held = store.Get("old")!;
+        Assert.Equal(default, held.CreatedAt);
+        var next = held.Copy();
+        next.AccessToken = "at-refreshed";
+        Assert.True(store.CompareAndSet("old", held.Version, next));
+        Assert.Equal(default, store.Get("old")!.CreatedAt);
+        // A first write is stamped.
+        store.Set("new", Tokens("nia"));
+        Assert.NotEqual(default, store.Get("new")!.CreatedAt);
+    }
+
+    [Fact]
     public void ASessionIsListedBeforeItIsWrittenAndAFailedListingWritesNothing()
     {
         var shared = new Failing();
@@ -855,7 +932,8 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         var keys = new StaticCacheKeyProvider(Enumerable.Repeat((byte)0x44, 32).ToArray());
         var rp = RelyingParty.Create(ConfigMap());
         rp.SessionStore = new ProtectedSessionTokenStore(shared, keys);
-        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+        var told = new List<(List<string> Ids, Dictionary<string, object?> Signal)>();
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (ids, signal) => { lock (told) told.Add((ids.ToList(), signal)); })
             .WithRelyingParty(rp)
             .WithEndOn(SignalsReceiver.TokenRemovingEvents)
             .WithPollIntervalMs(60_000)
@@ -865,6 +943,7 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         receiver.Start();
         receiver.Stop();
         SignIn(rp, "window-user", "window-1");
+        receiver.Track(new Dictionary<string, object?> { ["local_id"] = "window-1", ["person"] = "window-user" });
         shared.FailRemovals = true;
         var jti = tx.Deliver(Events.Event["accountDisabled"], Person(tx.Stub.BaseUrl, "window-user"), null, tx.Signing);
         // The first failure leaves it unacknowledged; past the window it is refused.
@@ -883,6 +962,10 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         receiver.PollOnce();
         Assert.Equal(0, receiver.RetryCount);
         Assert.Null(rp.SessionTokensFor("window-1"));
+        // The tracked session ends with it, and the application is told.
+        var last = Assert.Single(told);
+        Assert.Equal(new[] { "window-1" }, last.Ids);
+        Assert.Equal(true, last.Signal["retried"]);
     }
 
     [Fact]
@@ -1167,6 +1250,70 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         Assert.Null(writer.Get("out-1"));
         // Its listing is stale, and a later removal skips it.
         Assert.Equal(0, writer.RemoveMatching("olga", null, null));
+    }
+
+    [Fact]
+    public void ASignOutNeverThrowsWhenTheIndexKeyFails()
+    {
+        Reset();
+        var good = new StaticCacheKeyProvider(TokenCacheTests.Key(41));
+        var failing = false;
+        var keys = new DelegateCacheKeyProvider(good.Current, good.ById, () => failing ? throw new TimeoutException("the key service is down") : good.IndexKey());
+        var rp = RelyingParty.Create(ConfigMap());
+        rp.SessionStore = new ProtectedSessionTokenStore(new MemoryTokenCacheStore(), keys);
+        SignIn(rp, "ik-user", "ik-1");
+        rp.RememberSession(new RelyingParty.Login { Subject = "ik-user", SessionId = "ik-1" });
+        failing = true;
+        rp.RemoveSession("ik-1");
+        failing = false;
+        // The sign-in this process decides on is forgotten all the same.
+        var logins = (System.Collections.IDictionary)typeof(RelyingParty)
+            .GetField("logins", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(rp)!;
+        Assert.False(logins.Contains(TokenCacheSlots.Sha256("ik-1")));
+    }
+
+    [Fact]
+    public void AnUnverifiedAddressIsNotUsedToFindSessions()
+    {
+        Reset();
+        var rp = RelyingParty.Create(ConfigMap());
+        lock (fx.State) fx.State.EmailUnverified = true;
+        SignIn(rp, "unv-user", "unv-1");
+        Assert.Equal(0, rp.RemoveSessionsOf(null, null, "unv-user@example.com"));
+        Assert.NotNull(rp.SessionTokensFor("unv-1"));
+        lock (fx.State) fx.State.EmailUnverified = false;
+        SignIn(rp, "ver-user", "ver-1");
+        Assert.Equal(1, rp.RemoveSessionsOf(null, null, "ver-user@example.com"));
+        Assert.Null(rp.SessionTokensFor("ver-1"));
+    }
+
+    [Fact]
+    public void AnEvictedSetWithoutIatIsCutOffAtItsFirstFailure()
+    {
+        Reset();
+        var rp = RelyingParty.Create(ConfigMap());
+        rp.SessionStore = new Unavailable();
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+            .WithRelyingParty(rp)
+            .WithEndOn(SignalsReceiver.TokenRemovingEvents)
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.FailureBound = 1;
+        receiver.Start();
+        receiver.Stop();
+        tx.Deliver(Events.Event["accountDisabled"], Person(tx.Stub.BaseUrl, "noiat-one"), null, tx.Signing, null);
+        tx.Deliver(Events.Event["accountDisabled"], Person(tx.Stub.BaseUrl, "noiat-two"), null, tx.Signing, null);
+        var before = DateTime.UtcNow;
+        receiver.PollOnce();
+        var firstPass = DateTime.UtcNow;
+        Thread.Sleep(2_000);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        var retry = Assert.Single(receiver.RetrySnapshot());
+        // First failure + 60 s, not the later arrival + 60 s.
+        Assert.InRange(retry.Cutoff, before.AddSeconds(60), firstPass.AddSeconds(60));
     }
 
     [Fact]

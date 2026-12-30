@@ -180,9 +180,9 @@ public sealed class TransmitterFixture : IDisposable
     }
 
     public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key) =>
-        Deliver(eventType, subId, extra, key, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Deliver(eventType, subId, extra, key, (long?)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
-    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key, long iat)
+    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key, long? iat)
     {
         var jti = Guid.NewGuid().ToString();
         var payload = new Dictionary<string, object?>
@@ -190,6 +190,7 @@ public sealed class TransmitterFixture : IDisposable
             ["iss"] = Stub.BaseUrl, ["aud"] = "my-app", ["jti"] = jti,
             ["iat"] = iat, ["sub_id"] = subId,
         };
+        if (iat == null) payload.Remove("iat");
         var body = new Dictionary<string, object?> { ["event_timestamp"] = 1 };
         if (extra != null) foreach (var entry in extra) body[entry.Key] = entry.Value;
         payload["events"] = new Dictionary<string, object?> { [eventType] = body };
@@ -331,6 +332,39 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
         receiver.PollOnce();
         receiver.PollOnce();
         Assert.Equal(new[] { "L-d1", "L-d2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.Stop();
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
+    {
+        var ended = new List<string>();
+        var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => { lock (ended) ended.AddRange(ids); })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(Session("L-g1", "gil", "IDP-G1"));
+        receiver.Track(Session("L-g2", "gil", "IDP-G2"));
+        receiver.Track(Session("L-h1", "hal", "IDP-H1"));
+        receiver.Track(new Dictionary<string, object?> { ["local_id"] = "L-n1", ["idp_session"] = "IDP-N1" });
+        Dictionary<string, object?> Sid(string id) => new()
+        {
+            ["format"] = "complex",
+            ["session"] = new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = id },
+        };
+        fx.Deliver(Events.Event["accountDisabled"], Sid("IDP-G1"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-g1", "L-g2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
+        ended.Clear();
+        // No known owner: the provider session's own sessions.
+        fx.Deliver(Events.Event["accountDisabled"], Sid("IDP-N1"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-n1" }, ended);
+        receiver.PollOnce();
         receiver.Stop();
     }
 

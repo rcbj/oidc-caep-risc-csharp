@@ -43,6 +43,13 @@ public sealed class SessionTokens
     /// refresh in flight still holds); compare-and-set is against it.
     /// </summary>
     public long Version { get; set; }
+    /// <summary>
+    /// The sign-in marker: a random number set once, when the sign-in is first written, and kept
+    /// by every later write of it (a touch, a refresh, a re-seal under a new key). The store keeps
+    /// a copy beside the entry, readable without its key, so a removal can tell an entry it cannot
+    /// open from a newer sign-in.
+    /// </summary>
+    public long Generation { get; set; }
 
     /// <summary>A copy.</summary>
     public SessionTokens Copy() => (SessionTokens)MemberwiseClone();
@@ -85,6 +92,7 @@ public sealed class SessionTokens
             writer.WriteNumber("createdAt", Millis(CreatedAt));
             writer.WriteNumber("lastUsedAt", Millis(LastUsedAt));
             writer.WriteNumber("ver", Version);
+            if (Generation != 0) writer.WriteNumber("gen", Generation);
             writer.WriteEndObject();
         }
         // The stream's own buffer is wiped; the caller wipes the copy.
@@ -116,6 +124,7 @@ public sealed class SessionTokens
             if (Num(root, "createdAt") is long created && created > 0) tokens.CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(created).UtcDateTime;
             if (Num(root, "lastUsedAt") is long used && used > 0) tokens.LastUsedAt = DateTimeOffset.FromUnixTimeMilliseconds(used).UtcDateTime;
             if (Num(root, "ver") is long ver) tokens.Version = ver;
+            if (Num(root, "gen") is long gen) tokens.Generation = gen;
             return tokens;
         }
         catch (JsonException)
@@ -234,6 +243,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         Action<string>? warn = null, ITokenCacheStore? indexStore = null)
     {
         backend = store ?? throw new ArgumentNullException(nameof(store));
+        warnLog = warn;
         indexes = indexStore ?? store;
         this.options = options ?? new TokenCacheOptions();
         if (keys == null && store is MemoryTokenCacheStore) keys = new MemoryCacheKeyProvider();
@@ -314,6 +324,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         // without being findable by an event. A listing whose write then fails
         // is a stale one, which a removal skips.
         Index(slot, stored);
+        WriteMarker(slot, stored.Generation);
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
             var raw = backend.Get(slot);
@@ -333,6 +344,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         var slot = TokenCacheSlots.Session(keys, sessionId);
         var raw = backend.Get(slot);
         backend.Remove(slot);
+        DropMarker(slot);
         if (raw != null && Decode(slot, raw, out var gone) == TokenCacheOpen.Opened && gone != null) Unindex(slot, gone);
     }
 
@@ -349,11 +361,15 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             {
                 if (!backend.CompareAndSet(slot, raw, null)) continue;
                 Unindex(slot, current);
+                DropMarker(slot);
                 return true;
             }
             var stored = Stamp(next, current);
+            // The same sign-in: its marker is kept.
+            if (current.Generation != 0) stored.Generation = current.Generation;
             // Listed before it is written, as in Set.
             Index(slot, stored);
+            if (stored.Generation != current.Generation) WriteMarker(slot, stored.Generation);
             // A raw entry that changed under the same version is a touch
             // (lastUsedAt): try again against it.
             if (!backend.CompareAndSet(slot, raw, Encode(slot, stored), Expiry(stored))) continue;
@@ -427,6 +443,66 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         return found;
     }
 
+    readonly Action<string>? warnLog;
+
+    // The entries a removal could not open (a key this process lacks), by
+    // slot, with the sign-in marker seen at that first failure; bounded, the
+    // oldest forgotten first.
+    readonly Dictionary<string, long> captured = new(StringComparer.Ordinal);
+    readonly Queue<string> capturedOrder = new();
+    const int CapturedBound = 10_000;
+
+    void Capture(string slot, long generation)
+    {
+        lock (captured)
+        {
+            if (captured.ContainsKey(slot)) return;
+            captured[slot] = generation;
+            capturedOrder.Enqueue(slot);
+            while (captured.Count > CapturedBound && capturedOrder.TryDequeue(out var oldest)) captured.Remove(oldest);
+        }
+    }
+
+    long? CapturedAt(string slot)
+    {
+        lock (captured) return captured.TryGetValue(slot, out var generation) ? generation : null;
+    }
+
+    void ForgetCaptured(string slot)
+    {
+        lock (captured) captured.Remove(slot);
+    }
+
+    // The sign-in marker kept beside an entry, sealed under the index seal
+    // key (which every process holds), or 0 when there is none.
+    string MarkerSlot(string slot) => TokenCacheSlots.Index(keys, "gen", slot);
+
+    long Marker(string slot)
+    {
+        var at = MarkerSlot(slot);
+        var raw = indexes.Get(at);
+        if (raw == null || ReadIndex(at, raw, out var list) != TokenCacheOpen.Opened || list == null || list.Count != 1) return 0;
+        return long.TryParse(list[0], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var generation) ? generation : 0;
+    }
+
+    void WriteMarker(string slot, long generation)
+    {
+        var at = MarkerSlot(slot);
+        indexes.Set(at, WriteIndex(at, new List<string> { generation.ToString(System.Globalization.CultureInfo.InvariantCulture) }));
+    }
+
+    void DropMarker(string slot)
+    {
+        try
+        {
+            indexes.Remove(MarkerSlot(slot));
+        }
+        catch (Exception)
+        {
+            // A marker left behind names a slot that is gone; it is harmless.
+        }
+    }
+
     enum Listing
     {
         // The slot is empty, or holds a session that no longer matches.
@@ -444,14 +520,33 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             var raw = backend.Get(slot);
             if (raw == null) return Listing.Stale;
             var opened = Decode(slot, raw, out var tokens);
+            if (opened == TokenCacheOpen.Invalid)
+            {
+                // Not authentic under a key this process holds: deleted.
+                if (!backend.CompareAndSet(slot, raw, null)) continue;
+                DropMarker(slot);
+                return Listing.Ended;
+            }
             if (opened != TokenCacheOpen.Opened || tokens == null)
             {
-                // Not readable here (a key this process lacks, or not
-                // authentic): the slot was listed under what the event names,
-                // in an index that authenticated, so it goes unopened. A
-                // revocation during a key rotation is never acknowledged
-                // while the session survives in another process.
+                // Under a key this process lacks (a rotation in progress).
+                // Within the redelivery window it is never deleted: the pass
+                // records the entry's sign-in marker and fails, so the event
+                // is delivered again. Past the window (a retry, which carries
+                // a cut-off) it is deleted, by compare-and-set, only when it
+                // still carries the marker recorded at that first failure: a
+                // touch or a re-seal keeps the marker, a newer sign-in does
+                // not, and a newer sign-in is kept.
+                var marker = Marker(slot);
+                if (createdAtOrBefore == null)
+                {
+                    if (marker != 0) Capture(slot, marker);
+                    throw new InvalidOperationException("token cache: a session named by the event is under a key this process does not hold yet");
+                }
+                if (marker == 0 || CapturedAt(slot) != marker) throw new InvalidOperationException("token cache: a session named by the event is under a key this process does not hold yet, and is not the sign-in the event named");
                 if (!backend.CompareAndSet(slot, raw, null)) continue;
+                ForgetCaptured(slot);
+                DropMarker(slot);
                 return Listing.Ended;
             }
             if (!Matches(tokens, subject, providerSession, email))
@@ -470,6 +565,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
                 // revocation is never lost to a refresh.
                 if (!backend.CompareAndSet(slot, raw, null)) continue;
                 Unindex(slot, tokens);
+                DropMarker(slot);
                 return Listing.Ended;
             }
             var stripped = Stamp(Stripped(tokens), tokens);
@@ -499,7 +595,15 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     {
         var now = DateTime.UtcNow;
         var stored = tokens.Copy();
-        if (stored.CreatedAt == default) stored.CreatedAt = previous != null && previous.CreatedAt != default ? previous.CreatedAt : now;
+        // The sign-in time: set at the first write, kept by every later one,
+        // and an unknown one (an entry written without it) stays unknown.
+        if (stored.CreatedAt == default)
+        {
+            if (previous == null) stored.CreatedAt = now;
+            else stored.CreatedAt = previous.CreatedAt;
+        }
+        // Write-once: a new sign-in gets one, every later write keeps it.
+        if (stored.Generation == 0) stored.Generation = previous != null && previous.Generation != 0 ? previous.Generation : SessionTokens.NewVersion();
         stored.LastUsedAt = now;
         // Random, never previous + 1: a session removed and signed in again
         // under the same id must not match a version a refresh still holds.
@@ -548,14 +652,15 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     void Evicted(string slot, string raw)
     {
         if (IsIndexSlot(slot)) return;
+        DropMarker(slot);
         if (Decode(slot, raw, out var gone) == TokenCacheOpen.Opened && gone != null) Unindex(slot, gone);
     }
 
     void Index(string slot, SessionTokens tokens)
     {
-        if (!string.IsNullOrEmpty(tokens.Subject)) List("sub", tokens.Subject, slot);
-        if (!string.IsNullOrEmpty(tokens.Sid)) List("sid", tokens.Sid, slot);
-        if (!string.IsNullOrEmpty(tokens.Email)) List("email", tokens.Email.ToLowerInvariant(), slot);
+        if (!string.IsNullOrEmpty(tokens.Subject)) List("sub", tokens.Subject, slot, true);
+        if (!string.IsNullOrEmpty(tokens.Sid)) List("sid", tokens.Sid, slot, false);
+        if (!string.IsNullOrEmpty(tokens.Email)) List("email", tokens.Email.ToLowerInvariant(), slot, false);
     }
 
     void Unindex(string slot, SessionTokens tokens)
@@ -576,9 +681,11 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     // grows past MaxSessionsPerSubject, so a list (and the cost of a sign-in)
     // stays bounded. A slot leaves a list otherwise only when its session goes
     // or no longer matches. Throws when the list cannot be written.
-    void List(string kind, string value, string slot)
+    void List(string kind, string value, string slot, bool capped)
     {
-        var cap = options.MaxSessionsPerSubject;
+        // Only a subject's list is capped: an address or a provider session
+        // is not someone's sessions to end.
+        var cap = capped ? options.MaxSessionsPerSubject : 0;
         var over = new List<string>();
         if (!TryUpdateIndex(kind, value, list =>
         {
@@ -595,6 +702,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
         {
             throw new InvalidOperationException("token cache: the session could not be indexed (too many concurrent writes, or the index key is not available)");
         }
+        if (over.Count > 0) Warn(warnLog, "token cache: a subject passed tokenCache.maxSessionsPerSubject (" + cap + "); ended its " + over.Count + " oldest session(s)");
         foreach (var oldest in over)
         {
             // Ended, not merely unlisted: a session that is in the store must
@@ -603,7 +711,11 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
             if (raw == null) continue;
             if (Decode(oldest, raw, out var gone) == TokenCacheOpen.Opened && gone != null)
             {
-                if (backend.CompareAndSet(oldest, raw, null)) Unindex(oldest, gone);
+                if (backend.CompareAndSet(oldest, raw, null))
+                {
+                    Unindex(oldest, gone);
+                    DropMarker(oldest);
+                }
             }
             else
             {

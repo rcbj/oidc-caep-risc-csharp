@@ -455,7 +455,7 @@ public sealed class SignalsReceiver
                     // them: the callback is told about them now.
                     try
                     {
-                        party?.RemoveSession(localId);
+                        party?.EndSession(localId);
                     }
                     catch (Exception err)
                     {
@@ -596,7 +596,7 @@ public sealed class SignalsReceiver
     // and the jtis dropped that way (a failure of one is past the window).
     readonly Dictionary<string, DateTime> firstFailure = new(StringComparer.Ordinal);
     readonly Queue<string> failureOrder = new();
-    readonly HashSet<string> evicted = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateTime> evicted = new(StringComparer.Ordinal);
     readonly Queue<string> evictedOrder = new();
     readonly LinkedList<Retry> retries = new();
     // Logged once when a poll's budget runs out; again only after the list
@@ -622,7 +622,11 @@ public sealed class SignalsReceiver
         lock (retryGate)
         {
             first = now;
-            if (evicted.Contains(jti)) return false;
+            if (evicted.TryGetValue(jti, out var then))
+            {
+                first = then;
+                return false;
+            }
             if (!firstFailure.TryGetValue(jti, out first))
             {
                 first = now;
@@ -630,8 +634,8 @@ public sealed class SignalsReceiver
                 failureOrder.Enqueue(jti);
                 while (firstFailure.Count > FailureBound && failureOrder.TryDequeue(out var oldest))
                 {
-                    if (!firstFailure.Remove(oldest)) continue;
-                    evicted.Add(oldest);
+                    if (!firstFailure.Remove(oldest, out var when)) continue;
+                    evicted[oldest] = when;
                     evictedOrder.Enqueue(oldest);
                     while (evicted.Count > 10_000 && evictedOrder.TryDequeue(out var older)) evicted.Remove(older);
                 }
@@ -669,6 +673,48 @@ public sealed class SignalsReceiver
         if (dropped > 0) log.Error("ssf: the local retry list is full; dropped the oldest " + dropped + " removal(s)");
     }
 
+    // A retried removal that succeeded: the tracked sessions it names (created
+    // at or before its cut-off; an unknown time is covered) end as they would
+    // have, with Remove Subject, and the application is told.
+    void EndRetried(Retry item)
+    {
+        var sessions = SessionsFor(item.EventType, item.Subject)
+            .Where(localId => index.CreatedAt(localId) is not DateTime created || created <= item.Cutoff)
+            .ToList();
+        if (sessions.Count == 0) return;
+        foreach (var localId in sessions)
+        {
+            party?.EndSession(localId);
+            var gone = index.Remove(localId);
+            if (gone == null) continue;
+            try
+            {
+                SubjectGone(gone);
+            }
+            catch (Exception err)
+            {
+                log.Warn("ssf: Remove Subject failed: " + err.Message);
+            }
+        }
+        var signal = new Dictionary<string, object?>
+        {
+            ["type"] = item.EventType,
+            ["payload"] = new Dictionary<string, object?>(),
+            ["subject"] = item.Subject,
+            ["sessions"] = sessions,
+            ["ended"] = true,
+            ["retried"] = true,
+        };
+        try
+        {
+            onEnd(sessions, signal);
+        }
+        catch (Exception err)
+        {
+            log.Error("ssf: onEndSessions threw for a retried " + item.EventType + " (the sessions are ended): " + err.Message);
+        }
+    }
+
     // At each poll: at most RetryBudgetEntries removals or RetryBudgetTime,
     // from the front; a failure goes to the back, so every entry has its turn.
     void RetryRemovals()
@@ -702,6 +748,7 @@ public sealed class SignalsReceiver
             try
             {
                 RemoveCachedTokens(item.EventType, item.Subject, item.EndSessions, item.Cutoff);
+                if (item.EndSessions) EndRetried(item);
             }
             catch (Exception)
             {
@@ -722,7 +769,9 @@ public sealed class SignalsReceiver
         if (!string.IsNullOrEmpty(idp) && Events.Event["sessionRevoked"] == eventType) return index.ByIdpSession(idp);
         if (subject.GetValueOrDefault("person") is string person) return index.ByPerson(person);
         if (subject.GetValueOrDefault("email") is string email) return index.ByEmail(email);
-        if (!string.IsNullOrEmpty(idp)) return index.ByIdpSession(idp);
+        // Naming only a provider session, an account-wide event ends every
+        // session of its owners.
+        if (!string.IsNullOrEmpty(idp)) return index.ByOwnersOfIdpSession(idp);
         return new List<string>();
     }
 
