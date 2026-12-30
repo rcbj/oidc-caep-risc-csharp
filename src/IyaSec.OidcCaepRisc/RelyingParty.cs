@@ -640,9 +640,19 @@ public sealed class RelyingParty
     /// As <see cref="RemoveSessionsOf(string?, string?, string?, bool)"/>, but only sessions created
     /// at or before <paramref name="createdAtOrBefore"/> (an unknown creation time counts as covered).
     /// </summary>
-    public int RemoveSessionsOf(string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
+    public int RemoveSessionsOf(string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore) =>
+        RemoveSessionsOf(null, subject, providerSession, email, endSessions, createdAtOrBefore);
+
+    // For one event of the Shared Signals receiver (eventKey: the SET's jti
+    // and the event type), so the token store keeps what that event's first
+    // failure captured (ProtectedSessionTokenStore.RemoveMatchingFor).
+    internal int RemoveSessionsOf(string? eventKey, string? subject, string? providerSession, string? email, bool endSessions, DateTime? createdAtOrBefore)
     {
-        if (!endSessions) return store.RemoveMatching(subject, providerSession, email, false, createdAtOrBefore);
+        var current = store;
+        int Matching(bool ending) => current is ProtectedSessionTokenStore protectedStore ?
+            protectedStore.RemoveMatchingFor(eventKey, subject, providerSession, email, ending, createdAtOrBefore) :
+            current.RemoveMatching(subject, providerSession, email, ending, createdAtOrBefore);
+        if (!endSessions) return Matching(false);
         // This process's own record of those sign-ins (DecideSession's) goes
         // too; another process's denies once the store's entry is gone.
         foreach (var entry in logins)
@@ -659,7 +669,14 @@ public sealed class RelyingParty
                 logins.TryRemove(entry.Key, out _);
             }
         }
-        return store.RemoveMatching(subject, providerSession, email, true, createdAtOrBefore);
+        return Matching(true);
+    }
+
+    // Forgets what an event's failed removals captured, when the receiver
+    // drops its retry.
+    internal void ForgetRemovalCapture(string eventKey)
+    {
+        if (store is ProtectedSessionTokenStore protectedStore) protectedStore.ForgetCapture(eventKey);
     }
 
     static TokenCacheOptions CacheOptionsOf(IReadOnlyDictionary<string, object?> config)
@@ -1126,7 +1143,7 @@ public sealed class RelyingParty
     // the provider says it is verified: an unverified address could name
     // someone else's sessions.
     internal static string? VerifiedEmail(Login login) =>
-        login.Claims?.GetValueOrDefault("email_verified") is true or "true" ? login.Email : null;
+        login.Claims?.GetValueOrDefault("email_verified") is true ? login.Email : null;
 
     static SessionTokens Held(Login login) => new()
     {

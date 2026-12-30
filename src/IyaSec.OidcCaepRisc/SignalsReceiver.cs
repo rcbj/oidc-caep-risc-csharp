@@ -407,7 +407,7 @@ public sealed class SignalsReceiver
             if (party == null || !RevokesTokens(entry.Key)) continue;
             var body = Map(entry.Value);
             var id = payload.GetValueOrDefault("sub_id") ?? body?.GetValueOrDefault("subject");
-            removals.Add(new Retry(entry.Key, Events.SubjectOf(id, Convert.ToString(config["issuer"])!), endOn.Contains(entry.Key), issued));
+            removals.Add(new Retry(entry.Key, Events.SubjectOf(id, Convert.ToString(config["issuer"])!), endOn.Contains(entry.Key), issued) { Key = jti + "\u0000" + entry.Key });
         }
         foreach (var entry in events)
         {
@@ -430,7 +430,7 @@ public sealed class SignalsReceiver
             {
                 try
                 {
-                    signal["cacheEntriesRemoved"] = RemoveCachedTokens(eventType, subject, endOn.Contains(eventType));
+                    signal["cacheEntriesRemoved"] = RemoveCachedTokens(jti + "\u0000" + eventType, eventType, subject, endOn.Contains(eventType));
                 }
                 catch (Exception err)
                 {
@@ -557,16 +557,16 @@ public sealed class SignalsReceiver
     // person (by subject, and by email when the event names one).
     // The sessions end (in every process sharing the store) only for an event
     // in the endOn list; for any other, only their tokens go.
-    int RemoveCachedTokens(string eventType, Dictionary<string, object?> subject, bool endSessions, DateTime? createdAtOrBefore = null)
+    int RemoveCachedTokens(string? eventKey, string eventType, Dictionary<string, object?> subject, bool endSessions, DateTime? createdAtOrBefore = null)
     {
         var person = subject.GetValueOrDefault("person") as string;
         var email = subject.GetValueOrDefault("email") as string;
         if (Events.Event["sessionRevoked"] == eventType && subject.GetValueOrDefault("idpSession") is string idp && idp.Length > 0)
         {
-            return party!.RemoveSessionsOf(null, idp, null, endSessions, createdAtOrBefore);
+            return party!.RemoveSessionsOf(eventKey, null, idp, null, endSessions, createdAtOrBefore);
         }
         if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return 0;
-        return party!.RemoveSessionsOf(person, null, email, endSessions, createdAtOrBefore);
+        return party!.RemoveSessionsOf(eventKey, person, null, email, endSessions, createdAtOrBefore);
     }
 
     // ---- When a removal keeps failing ------------------------------------
@@ -589,6 +589,9 @@ public sealed class SignalsReceiver
     // min(Issued, the first failure's arrival) + RetrySkew.
     internal sealed record Retry(string EventType, Dictionary<string, object?> Subject, bool EndSessions, DateTime Issued)
     {
+        // The SET's jti and the event type: what the token store keys this
+        // event's captures by.
+        public string? Key { get; init; }
         public DateTime Cutoff { get; init; } = Issued + RetrySkew;
         // Past it the retry is dropped, with one log line: an entry this
         // process still cannot open after so long is left to its lifetime.
@@ -769,11 +772,12 @@ public sealed class SignalsReceiver
             if (DateTime.UtcNow > item.Deadline)
             {
                 log.Warn("ssf: a removal for a " + item.EventType + " event was dropped after " + RetryDeadline + " of retries; a session this process cannot read is left to its lifetime");
+                if (item.Key != null) party.ForgetRemovalCapture(item.Key);
                 continue;
             }
             try
             {
-                RemoveCachedTokens(item.EventType, item.Subject, item.EndSessions, item.Cutoff);
+                RemoveCachedTokens(item.Key, item.EventType, item.Subject, item.EndSessions, item.Cutoff);
                 if (item.EndSessions) EndRetried(item);
             }
             catch (Exception)

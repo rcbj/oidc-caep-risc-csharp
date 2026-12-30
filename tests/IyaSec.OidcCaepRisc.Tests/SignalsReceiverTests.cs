@@ -336,6 +336,28 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
     }
 
     [Fact]
+    public void AnAccountWideEventNamingABareOpaqueIdEndsThatPersonsSessions()
+    {
+        var ended = new List<string>();
+        var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => { lock (ended) ended.AddRange(ids); })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(Session("L-p1", "pia", "IDP-P1"));
+        receiver.Track(Session("L-p2", "pia", "IDP-P2"));
+        receiver.Track(Session("L-q1", "quinn", "urn:uuid:pia"));
+        fx.Deliver(Events.Event["accountDisabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:pia" }, null, fx.Signing);
+        receiver.PollOnce();
+        // The person's sessions, and not a session whose provider id is that value.
+        Assert.Equal(new[] { "L-p1", "L-p2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
+        receiver.Stop();
+    }
+
+    [Fact]
     public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
     {
         var ended = new List<string>();

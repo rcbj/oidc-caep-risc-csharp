@@ -144,8 +144,8 @@ public class TokenCacheTests
         Assert.Equal("alice", a.Get("s")!.Subject);
         // Within the redelivery window a revocation B receives fails, every
         // time (the event is delivered again), and deletes nothing.
-        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("alice", null, null));
-        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("alice", null, null));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatchingFor("e-alice", "alice", null, null, true, null));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatchingFor("e-alice", "alice", null, null, true, null));
         Assert.NotNull(a.Get("s"));
         // A refresh in A changes the bytes, not the sign-in marker.
         var cutoff = DateTime.UtcNow.AddMinutes(1);
@@ -157,14 +157,14 @@ public class TokenCacheTests
         Assert.NotEqual(before, shared.Get(TokenCacheSlots.Session(aKeys, "s")));
         // Past the window, the retry deletes it unopened: it still carries the
         // marker recorded at the first failure.
-        Assert.Equal(1, b.RemoveMatching("alice", null, null, true, cutoff));
+        Assert.Equal(1, b.RemoveMatchingFor("e-alice", "alice", null, null, true, cutoff));
         Assert.Null(a.Get("s"));
         // A newer sign-in under the same slot carries a new marker: kept, and
         // the retry keeps failing until it opens here.
         a.Set("r", Tokens("rita"));
-        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("rita", null, null));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatchingFor("e-rita", "rita", null, null, true, null));
         a.Set("r", Tokens("rita", "sid-r2"));
-        Assert.Equal(0, b.RemoveMatching("rita", null, null, true, cutoff));
+        Assert.Equal(0, b.RemoveMatchingFor("e-rita", "rita", null, null, true, cutoff));
         Assert.NotNull(a.Get("r"));
         // What stays is the session's listings under its provider session and
         // address, which a removal by them would skip as stale.
@@ -185,13 +185,21 @@ public class TokenCacheTests
         var shared = new MemoryTokenCacheStore();
         var index = Key(9);
         var a = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
-        var b = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
+        var warned = new List<string>();
+        var b = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index), null,
+            line => { lock (warned) warned.Add(line); });
         a.Set("old", Tokens("nina"));
         // The first failure reads nina's list: it holds "old".
-        Assert.Throws<InvalidOperationException>(() => b.RemoveMatching("nina", null, null));
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatchingFor("e-nina", "nina", null, null, true, null));
         // A sign-in after it is on the list, but was not on it then.
         a.Set("new", Tokens("nina"));
-        Assert.Equal(1, b.RemoveMatching("nina", null, null, true, DateTime.UtcNow.AddMinutes(1)));
+        // Another event that succeeds does not wipe this one's capture, and
+        // an event with no capture of its own keeps what it cannot read.
+        Assert.Equal(0, b.RemoveMatchingFor("e-other", null, null, "nobody@example.com", true, null));
+        Assert.Equal(0, b.RemoveMatchingFor("e-uncaptured", "nina", null, null, true, DateTime.UtcNow.AddMinutes(1)));
+        Assert.NotNull(a.Get("old"));
+        lock (warned) Assert.Single(warned, line => line.Contains("cannot read"));
+        Assert.Equal(1, b.RemoveMatchingFor("e-nina", "nina", null, null, true, DateTime.UtcNow.AddMinutes(1)));
         Assert.Null(a.Get("old"));
         Assert.NotNull(a.Get("new"));
     }
@@ -213,12 +221,12 @@ public class TokenCacheTests
         var b = new ProtectedSessionTokenStore(shared, keys);
         var cutoff = DateTime.UtcNow.AddMinutes(1);
         // Nothing could be read: nothing is captured, and the retry stays pending.
-        Assert.ThrowsAny<Exception>(() => b.RemoveMatching("olga", null, null));
-        Assert.ThrowsAny<Exception>(() => b.RemoveMatching("olga", null, null, true, cutoff));
+        Assert.ThrowsAny<Exception>(() => b.RemoveMatchingFor("e-olga", "olga", null, null, true, null));
+        Assert.ThrowsAny<Exception>(() => b.RemoveMatchingFor("e-olga", "olga", null, null, true, cutoff));
         Assert.NotNull(a.Get("ola"));
         // The first pass that reads the list captures it.
         Volatile.Write(ref lacksIndex, 0);
-        Assert.Equal(1, b.RemoveMatching("olga", null, null, true, cutoff));
+        Assert.Equal(1, b.RemoveMatchingFor("e-olga", "olga", null, null, true, cutoff));
         Assert.Null(a.Get("ola"));
     }
 
@@ -1391,8 +1399,11 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         Assert.True(logins.Contains(TokenCacheSlots.Sha256("unv-1")));
         var unverified = new RelyingParty.Login { Subject = "unv-user", Email = "unv-user@example.com", Claims = new Dictionary<string, object?> { ["email_verified"] = false } };
         Assert.False(SessionIndex.TrackedFromLogin("unv-1", unverified, null).ContainsKey("email"));
+        // Only the boolean true counts.
         var asString = new RelyingParty.Login { Subject = "s-user", Email = "s-user@example.com", Claims = new Dictionary<string, object?> { ["email_verified"] = "true" } };
-        Assert.Equal("s-user@example.com", SessionIndex.TrackedFromLogin("s-1", asString, null)["email"]);
+        Assert.False(SessionIndex.TrackedFromLogin("s-1", asString, null).ContainsKey("email"));
+        var asBoolean = new RelyingParty.Login { Subject = "b-user", Email = "b-user@example.com", Claims = new Dictionary<string, object?> { ["email_verified"] = true } };
+        Assert.Equal("b-user@example.com", SessionIndex.TrackedFromLogin("b-1", asBoolean, null)["email"]);
         lock (fx.State) fx.State.EmailUnverified = false;
         SignIn(rp, "ver-user", "ver-1");
         Assert.Equal(1, rp.RemoveSessionsOf(null, null, "ver-user@example.com"));
