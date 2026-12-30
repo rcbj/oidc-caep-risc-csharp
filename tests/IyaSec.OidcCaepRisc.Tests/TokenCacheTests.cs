@@ -180,6 +180,30 @@ public class TokenCacheTests
     }
 
     [Fact]
+    public void ALaterEventThatFailsInTheWindowCapturesItsListsAndANewerSignInIsKept()
+    {
+        var shared = new MemoryTokenCacheStore();
+        var index = Key(9);
+        var a = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, index));
+        var b = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) }, index));
+        a.Set("vic-old", Tokens("vic"));
+        // An earlier event of its SET failed, so this one starts with its list unread.
+        b.NoteUnread("e-later", "vic", null, null);
+        Assert.Equal(1, b.CaptureCount);
+        // Redelivered within the window, it runs, cannot open vic-old, and
+        // captures vic's list as it reads it now.
+        Assert.Throws<InvalidOperationException>(() => b.RemoveMatchingFor("e-later", "vic", null, null, true, null));
+        Assert.Equal(1, b.CaptureCount);
+        // A sign-in made after that is on the list too, unreadable as well.
+        a.Set("vic-new", Tokens("vic"));
+        // Past the window the captured entry goes and the newer one stays.
+        Assert.Equal(1, b.RemoveMatchingFor("e-later", "vic", null, null, true, DateTime.UtcNow.AddMinutes(1)));
+        Assert.Null(a.Get("vic-old"));
+        Assert.NotNull(a.Get("vic-new"));
+        Assert.Equal(0, b.CaptureCount);
+    }
+
+    [Fact]
     public void PastTheWindowASignInTheFirstFailureDidNotListIsKept()
     {
         var shared = new MemoryTokenCacheStore();
