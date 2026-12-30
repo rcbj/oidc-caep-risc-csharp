@@ -513,10 +513,14 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     {
         public readonly Dictionary<string, Dictionary<string, long>> Lists = new(StringComparer.Ordinal);
         public readonly HashSet<string> Unread = new(StringComparer.Ordinal);
+        // Its place in captureOrder, so forgetting it takes it out in constant time.
+        public LinkedListNode<string>? Node;
     }
 
     readonly Dictionary<string, EventCapture> captures = new(StringComparer.Ordinal);
-    readonly Queue<string> captureOrder = new();
+    // The events captured, oldest first; a forgotten one leaves it, so the
+    // bound evicts only captures still held.
+    readonly LinkedList<string> captureOrder = new();
     internal const int CaptureBound = 10_000;
 
     static string ListKey(string kind, string value) => kind + "\u0000" + TokenCacheSlots.Sha256(value);
@@ -546,9 +550,7 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
                 {
                     if (!read.Contains(list)) state.Unread.Add(list);
                 }
-                captures[eventKey] = state;
-                captureOrder.Enqueue(eventKey);
-                while (captures.Count > CaptureBound && captureOrder.TryDequeue(out var oldest)) captures.Remove(oldest);
+                Hold(eventKey, state);
                 return;
             }
             foreach (var list in read)
@@ -556,6 +558,44 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
                 if (!state.Unread.Remove(list)) continue;
                 state.Lists[list] = EntriesOf(list);
             }
+        }
+    }
+
+    // Holds a new capture, evicting the oldest past the bound. Under captures.
+    void Hold(string eventKey, EventCapture state)
+    {
+        captures[eventKey] = state;
+        state.Node = captureOrder.AddLast(eventKey);
+        while (captures.Count > CaptureBound && captureOrder.First is { } oldest)
+        {
+            captureOrder.RemoveFirst();
+            captures.Remove(oldest.Value);
+        }
+    }
+
+    // An event of a SET whose earlier event failed never ran its own pass:
+    // it gets a capture with every list it names unread, so the first pass
+    // that reads a list past the window captures it. Nothing changes for an
+    // event that already has one.
+    internal void NoteUnread(string eventKey, string? subject, string? providerSession, string? email)
+    {
+        var state = new EventCapture();
+        if (!string.IsNullOrEmpty(subject)) state.Unread.Add(ListKey("sub", subject));
+        if (!string.IsNullOrEmpty(providerSession)) state.Unread.Add(ListKey("sid", providerSession));
+        if (!string.IsNullOrEmpty(email)) state.Unread.Add(ListKey("email", email.ToLowerInvariant()));
+        if (state.Unread.Count == 0) return;
+        lock (captures)
+        {
+            if (captures.ContainsKey(eventKey)) return;
+            Hold(eventKey, state);
+        }
+    }
+
+    internal int CaptureCount
+    {
+        get
+        {
+            lock (captures) return captureOrder.Count;
         }
     }
 
@@ -575,7 +615,11 @@ public class ProtectedSessionTokenStore : ISessionTokenStore
     // when the receiver drops its retry.
     internal void ForgetCapture(string eventKey)
     {
-        lock (captures) captures.Remove(eventKey);
+        lock (captures)
+        {
+            if (!captures.Remove(eventKey, out var state)) return;
+            if (state.Node != null) captureOrder.Remove(state.Node);
+        }
     }
 
     // The sign-in marker kept beside an entry, sealed under the index seal

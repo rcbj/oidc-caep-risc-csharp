@@ -200,6 +200,14 @@ public class TokenCacheTests
         Assert.NotNull(a.Get("old"));
         lock (warned) Assert.Single(warned, line => line.Contains("cannot read"));
         Assert.Equal(1, b.RemoveMatchingFor("e-nina", "nina", null, null, true, DateTime.UtcNow.AddMinutes(1)));
+        // A capture forgotten leaves the order as well, so nothing accumulates.
+        Assert.Equal(0, b.CaptureCount);
+        for (var i = 0; i < 100; i++)
+        {
+            b.NoteUnread("e-" + i, "nobody-" + i, null, null);
+            b.ForgetCapture("e-" + i);
+        }
+        Assert.Equal(0, b.CaptureCount);
         Assert.Null(a.Get("old"));
         Assert.NotNull(a.Get("new"));
     }
@@ -1017,6 +1025,70 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         var last = Assert.Single(told);
         Assert.Equal(new[] { "window-1" }, last.Ids);
         Assert.Equal(true, last.Signal["retried"]);
+    }
+
+    [Fact]
+    public void InATwoEventSetWhoseFirstEventFailsTheSecondIsCapturedAtItsFirstReadableListing()
+    {
+        Reset();
+        var shared = new MemoryTokenCacheStore();
+        var index = TokenCacheTests.Key(9);
+        var writer = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = TokenCacheTests.Key(1), ["k2"] = TokenCacheTests.Key(2) }, index));
+        var store = new ProtectedSessionTokenStore(shared, new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = TokenCacheTests.Key(1) }, index));
+        var rp = RelyingParty.Create(ConfigMap());
+        rp.SessionStore = store;
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+            .WithRelyingParty(rp)
+            .WithEndOn(SignalsReceiver.TokenRemovingEvents)
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.RedeliveryWindow = TimeSpan.Zero;
+        receiver.Start();
+        receiver.Stop();
+        // Both sessions are under a key this process does not hold.
+        writer.Set("s-alpha", TokenCacheTests.Tokens("alpha"));
+        writer.Set("s-beta", TokenCacheTests.Tokens("beta"));
+        var jti = tx.DeliverEvents(new List<(string, Dictionary<string, object?>)>
+        {
+            (Events.Event["accountDisabled"], Person(tx.Stub.BaseUrl, "alpha")),
+            (Events.Event["credentialCompromise"], Person(tx.Stub.BaseUrl, "beta")),
+        }, tx.Signing);
+        // The first event fails, so the second never runs its own pass.
+        receiver.PollOnce();
+        Assert.NotNull(writer.Get("s-beta"));
+        // Past the window both are retried: the first by its capture, the
+        // second by its first readable listing.
+        receiver.PollOnce();
+        receiver.PollOnce();
+        lock (tx.Stub) Assert.True(tx.Stub.Errs.ContainsKey(jti));
+        Assert.Null(writer.Get("s-alpha"));
+        Assert.Null(writer.Get("s-beta"));
+        Assert.Equal(0, receiver.RetryCount);
+        Assert.Equal(0, store.CaptureCount);
+        Assert.Equal(0, receiver.FailureOrderCount);
+    }
+
+    [Fact]
+    public void ARetryDroppedAtTheBoundForgetsItsCapture()
+    {
+        Reset();
+        var store = new ProtectedSessionTokenStore(new MemoryTokenCacheStore(), new StaticCacheKeyProvider(TokenCacheTests.Key(5)));
+        var rp = RelyingParty.Create(ConfigMap());
+        rp.SessionStore = store;
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { })
+            .WithRelyingParty(rp)
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        rp.NoteRemovalUnread("e-dropped", "dora", null, null);
+        Assert.Equal(1, store.CaptureCount);
+        var subject = new Dictionary<string, object?> { ["person"] = "dora" };
+        var items = new List<SignalsReceiver.Retry> { new(Events.Event["accountDisabled"], subject, true, DateTime.UtcNow) { Key = "e-dropped" } };
+        for (var i = 0; i < SignalsReceiver.RetryBound; i++) items.Add(new(Events.Event["accountDisabled"], subject, true, DateTime.UtcNow));
+        receiver.KeepForRetry(items);
+        Assert.Equal(SignalsReceiver.RetryBound, receiver.RetryCount);
+        Assert.Equal(0, store.CaptureCount);
     }
 
     [Fact]

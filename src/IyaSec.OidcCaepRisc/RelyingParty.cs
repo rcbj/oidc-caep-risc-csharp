@@ -679,6 +679,13 @@ public sealed class RelyingParty
         if (store is ProtectedSessionTokenStore protectedStore) protectedStore.ForgetCapture(eventKey);
     }
 
+    // An event of a SET that failed before this event ran: its lists are
+    // marked unread (ProtectedSessionTokenStore.NoteUnread).
+    internal void NoteRemovalUnread(string eventKey, string? subject, string? providerSession, string? email)
+    {
+        if (store is ProtectedSessionTokenStore protectedStore) protectedStore.NoteUnread(eventKey, subject, providerSession, email);
+    }
+
     static TokenCacheOptions CacheOptionsOf(IReadOnlyDictionary<string, object?> config)
     {
         var options = new TokenCacheOptions();

@@ -182,6 +182,21 @@ public sealed class TransmitterFixture : IDisposable
     public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key) =>
         Deliver(eventType, subId, extra, key, (long?)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
+    // A SET of several events, each naming its own subject, in this order.
+    public string DeliverEvents(List<(string Type, Dictionary<string, object?> Subject)> events, RSA key)
+    {
+        var jti = Guid.NewGuid().ToString();
+        var bodies = new Dictionary<string, object?>();
+        foreach (var (type, subject) in events) bodies[type] = new Dictionary<string, object?> { ["event_timestamp"] = 1, ["subject"] = subject };
+        var payload = new Dictionary<string, object?>
+        {
+            ["iss"] = Stub.BaseUrl, ["aud"] = "my-app", ["jti"] = jti,
+            ["iat"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ["events"] = bodies,
+        };
+        lock (Stub.Queue) Stub.Queue[jti] = Jws(payload, key, null);
+        return jti;
+    }
+
     public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key, long? iat)
     {
         var jti = Guid.NewGuid().ToString();

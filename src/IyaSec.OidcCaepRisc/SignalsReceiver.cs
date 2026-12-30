@@ -437,6 +437,7 @@ public sealed class SignalsReceiver
                     // Not handled: the SET is neither acknowledged nor refused,
                     // so the transmitter delivers it again and the removal is
                     // tried again. Removing is idempotent.
+                    NoteLaterUnread(removals, jti + "\u0000" + eventType);
                     throw new NotHandledYet("removing the cached tokens for " + eventType + " failed: " + err.Message, err, removals, iatTime);
                 }
             }
@@ -472,6 +473,7 @@ public sealed class SignalsReceiver
                                 log.Error("ssf: onEndSessions threw for " + eventType + " (the sessions removed before a failure): " + thrown.Message);
                             }
                         }
+                        NoteLaterUnread(removals, jti + "\u0000" + eventType);
                         throw new NotHandledYet("ending session " + localId + " failed: " + err.Message, err, removals, iatTime);
                     }
                     removed.Add(localId);
@@ -557,6 +559,28 @@ public sealed class SignalsReceiver
     // person (by subject, and by email when the event names one).
     // The sessions end (in every process sharing the store) only for an event
     // in the endOn list; for any other, only their tokens go.
+    // The events after the one that failed never ran their passes: each is
+    // given a capture with its lists unread, so past the window the first
+    // readable listing is its capture, as for a list the failing event could
+    // not read.
+    void NoteLaterUnread(List<Retry> removals, string failedKey)
+    {
+        var at = removals.FindIndex(item => item.Key == failedKey);
+        for (var i = at + 1; at >= 0 && i < removals.Count; i++)
+        {
+            var item = removals[i];
+            if (item.Key == null) continue;
+            var person = item.Subject.GetValueOrDefault("person") as string;
+            var email = item.Subject.GetValueOrDefault("email") as string;
+            if (Events.Event["sessionRevoked"] == item.EventType && item.Subject.GetValueOrDefault("idpSession") is string idp && idp.Length > 0)
+            {
+                party!.NoteRemovalUnread(item.Key, null, idp, null);
+                continue;
+            }
+            party!.NoteRemovalUnread(item.Key, person, null, email);
+        }
+    }
+
     int RemoveCachedTokens(string? eventKey, string eventType, Dictionary<string, object?> subject, bool endSessions, DateTime? createdAtOrBefore = null)
     {
         var person = subject.GetValueOrDefault("person") as string;
@@ -618,10 +642,12 @@ public sealed class SignalsReceiver
     readonly object retryGate = new();
     // jti -> the first failure; its order, to drop the oldest at the bound;
     // and the jtis dropped that way (a failure of one is past the window).
-    readonly Dictionary<string, DateTime> firstFailure = new(StringComparer.Ordinal);
-    readonly Queue<string> failureOrder = new();
-    readonly Dictionary<string, DateTime> evicted = new(StringComparer.Ordinal);
-    readonly Queue<string> evictedOrder = new();
+    // Each order holds a node per jti, taken out when the jti settles, so
+    // neither grows past its map nor evicts a jti still held.
+    readonly Dictionary<string, (DateTime At, LinkedListNode<string> Node)> firstFailure = new(StringComparer.Ordinal);
+    readonly LinkedList<string> failureOrder = new();
+    readonly Dictionary<string, (DateTime At, LinkedListNode<string> Node)> evicted = new(StringComparer.Ordinal);
+    readonly LinkedList<string> evictedOrder = new();
     readonly LinkedList<Retry> retries = new();
     // Logged once when a poll's budget runs out; again only after the list
     // has emptied.
@@ -648,23 +674,27 @@ public sealed class SignalsReceiver
             first = now;
             if (evicted.TryGetValue(jti, out var then))
             {
-                first = then;
+                first = then.At;
                 return false;
             }
-            if (!firstFailure.TryGetValue(jti, out first))
+            if (!firstFailure.TryGetValue(jti, out var held))
             {
                 first = now;
-                firstFailure[jti] = now;
-                failureOrder.Enqueue(jti);
-                while (firstFailure.Count > FailureBound && failureOrder.TryDequeue(out var oldest))
+                firstFailure[jti] = (now, failureOrder.AddLast(jti));
+                while (firstFailure.Count > FailureBound && failureOrder.First is { } oldest)
                 {
-                    if (!firstFailure.Remove(oldest, out var when)) continue;
-                    evicted[oldest] = when;
-                    evictedOrder.Enqueue(oldest);
-                    while (evicted.Count > 10_000 && evictedOrder.TryDequeue(out var older)) evicted.Remove(older);
+                    failureOrder.RemoveFirst();
+                    if (!firstFailure.Remove(oldest.Value, out var gone)) continue;
+                    evicted[oldest.Value] = (gone.At, evictedOrder.AddLast(oldest.Value));
+                    while (evicted.Count > 10_000 && evictedOrder.First is { } older)
+                    {
+                        evictedOrder.RemoveFirst();
+                        evicted.Remove(older.Value);
+                    }
                 }
                 return true;
             }
+            first = held.At;
             return now - first < RedeliveryWindow;
         }
     }
@@ -673,15 +703,23 @@ public sealed class SignalsReceiver
     {
         lock (retryGate)
         {
-            // Its queue item stays and is skipped when it comes up.
-            firstFailure.Remove(jti);
-            evicted.Remove(jti);
+            if (firstFailure.Remove(jti, out var failed)) failureOrder.Remove(failed.Node);
+            if (evicted.Remove(jti, out var gone)) evictedOrder.Remove(gone.Node);
+        }
+    }
+
+    internal int FailureOrderCount
+    {
+        get
+        {
+            lock (retryGate) return failureOrder.Count + evictedOrder.Count;
         }
     }
 
     internal void KeepForRetry(IEnumerable<Retry> items)
     {
         var dropped = 0;
+        var forget = new List<string>();
         lock (retryGate)
         {
             foreach (var item in items)
@@ -689,11 +727,14 @@ public sealed class SignalsReceiver
                 retries.AddLast(item.Deadline == DateTime.MaxValue ? item with { Deadline = DateTime.UtcNow + RetryDeadline } : item);
                 while (retries.Count > RetryBound)
                 {
+                    if (retries.First!.Value.Key is { } key) forget.Add(key);
                     retries.RemoveFirst();
                     dropped++;
                 }
             }
         }
+        // A dropped retry's capture goes with it.
+        foreach (var key in forget) party?.ForgetRemovalCapture(key);
         if (dropped > 0) log.Error("ssf: the local retry list is full; dropped the oldest " + dropped + " removal(s)");
     }
 
