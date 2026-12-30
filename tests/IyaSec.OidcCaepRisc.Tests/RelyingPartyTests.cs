@@ -49,7 +49,12 @@ public sealed class ProviderFixture : IDisposable
             HttpListenerContext ctx;
             try { ctx = await listener.GetContextAsync(); }
             catch { break; }
-            _ = Task.Run(() =>
+            // The handler runs on its own thread, one per request: a handler
+            // waits on the lock below (and sleeps under it when a test delays the
+            // token endpoint), and the concurrency tests block pool threads of
+            // their own, so on the shared pool an answer could wait past the
+            // client's timeout.
+            new Thread(() =>
             {
                 // One request at a time against the stub's state: the stub's
                 // dictionaries are plain, and the concurrency tests sign in many
@@ -67,7 +72,7 @@ public sealed class ProviderFixture : IDisposable
                     }
                     catch { /* The client sees a closed connection. */ }
                 }
-            });
+            }) { IsBackground = true }.Start();
         }
     }
 

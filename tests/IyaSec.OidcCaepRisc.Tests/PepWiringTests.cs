@@ -301,11 +301,15 @@ sealed class PdpStub : IDisposable
             HttpListenerContext ctx;
             try { ctx = await listener.GetContextAsync(); }
             catch { break; }
-            _ = Task.Run(() =>
+            // The handler runs on its own thread, one per request: it sleeps for
+            // DelayMs when a test holds an evaluation, so on the shared pool the
+            // held answers would queue behind each other and could outlast the
+            // PEP's timeout.
+            new Thread(() =>
             {
                 try { Handle(ctx); }
                 catch { try { ctx.Response.Abort(); } catch (Exception) { } }
-            });
+            }) { IsBackground = true }.Start();
         }
     }
 

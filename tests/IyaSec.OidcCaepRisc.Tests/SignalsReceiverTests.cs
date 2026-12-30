@@ -43,7 +43,12 @@ public sealed class TransmitterFixture : IDisposable
             HttpListenerContext ctx;
             try { ctx = await listener.GetContextAsync(); }
             catch { break; }
-            _ = Task.Run(() =>
+            // The handler runs on its own thread, one per request: a handler
+            // waits on the lock below (a test holds it to keep a Start inside
+            // discovery), and the concurrency tests block pool threads of their
+            // own, so on the shared pool an answer could wait past the client's
+            // timeout.
+            new Thread(() =>
             {
                 try { lock (Stub) Handle(ctx); }
                 catch (Exception err)
@@ -58,7 +63,7 @@ public sealed class TransmitterFixture : IDisposable
                     }
                     catch { /* The client sees a closed connection. */ }
                 }
-            });
+            }) { IsBackground = true }.Start();
         }
     }
 

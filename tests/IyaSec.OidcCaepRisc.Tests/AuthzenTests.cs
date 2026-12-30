@@ -122,7 +122,10 @@ public class AuthzenTests
                 ["application"] = application,
                 ["signals"] = false,
                 ["supportedObligations"] = Table["supportedObligations"],
-                ["pollIntervalMs"] = 60000,
+                // The PEP's smallest interval: the policy is pulled once as the
+                // PEP starts, and a pull that failed is retried well within
+                // Ready's wait rather than after it.
+                ["pollIntervalMs"] = 1000,
                 ["heartbeatIntervalMs"] = 60000,
                 ["fallbackPollMs"] = 60000,
                 ["timeoutMs"] = 5000,
