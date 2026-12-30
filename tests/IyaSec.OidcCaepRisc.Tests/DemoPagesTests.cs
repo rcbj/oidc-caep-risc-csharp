@@ -185,7 +185,7 @@ sealed class Site : IAsyncDisposable
     public DemoApp App { get; }
     public string Url { get; }
 
-    public Site(ProviderFixture provider, string? pdp = null, string? transmitter = null, string pepMode = "central")
+    public Site(ProviderFixture provider, string? pdp = null, string? transmitter = null, string pepMode = "central", long heartbeatIntervalMs = 60000)
     {
         Url = DemoPagesTests.Listen(listener);
         dir = Directory.CreateTempSubdirectory("oidc-demo-").FullName;
@@ -217,7 +217,7 @@ sealed class Site : IAsyncDisposable
                 ["permitCacheMs"] = 0,
                 ["timeoutMs"] = 2000,
                 ["pollIntervalMs"] = 60000,
-                ["heartbeatIntervalMs"] = 60000,
+                ["heartbeatIntervalMs"] = heartbeatIntervalMs,
                 ["fallbackPollMs"] = 60000,
             };
         }

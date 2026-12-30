@@ -39,7 +39,7 @@ public class DemoFlowTests : IClassFixture<ProviderFixture>
             fx.State.Users.Enqueue(AllowedUser);
             fx.State.Users.Enqueue(DeniedUser);
         }
-        await using var site = new Site(fx, pdp.Url, tx.Url, "local");
+        await using var site = new Site(fx, pdp.Url, tx.Url, "local", heartbeatIntervalMs: 1000);
         var signedOut = new Jar();
         foreach (var path in new[] { "/attribute-protected", "/orders/42" })
         {
@@ -150,8 +150,12 @@ public class DemoFlowTests : IClassFixture<ProviderFixture>
                 var held = pep.TryGetProperty("holdsPolicy", out var bit) && bit.ValueKind == JsonValueKind.True;
                 var count = pep.TryGetProperty("policyCount", out var policies) ? Number(policies) : -1;
                 var err = Text(pep, "lastError");
-                detail = "holdsPolicy=" + held + " policyCount=" + count + " lastError=" + err + " receiver=" + receiver;
-                if (held && count == 1 && err.Length == 0 && receiver.Contains("polling", StringComparison.Ordinal)) return;
+                var beats = pep.TryGetProperty("heartbeats", out var beat) ? Number(beat) : 0;
+                detail = "holdsPolicy=" + held + " policyCount=" + count + " heartbeats=" + beats + " lastError=" + err + " receiver=" + receiver;
+                // Ready is a heartbeat that SUCCEEDED and no problem left after it, not
+                // the first heartbeat's outcome: one that timed out is retried at the
+                // next interval, and lastError clears when one succeeds.
+                if (held && count == 1 && beats >= 1 && err.Length == 0 && receiver.Contains("polling", StringComparison.Ordinal)) return;
             }
             await Task.Delay(100);
         }
@@ -269,7 +273,10 @@ sealed class OrdersPdp : IDisposable
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch { return; }
-            ThreadPool.QueueUserWorkItem(_ => Handle(ctx));
+            // A thread of its own per request, never the shared pool: other test
+            // classes in this process block pool threads, and a queued answer
+            // could outlast the PEP's timeout.
+            new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
         }
     }
 
@@ -416,7 +423,10 @@ sealed class VerificationTx : IDisposable
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch { return; }
-            ThreadPool.QueueUserWorkItem(_ => Handle(ctx));
+            // A thread of its own per request, never the shared pool: other test
+            // classes in this process block pool threads, and a queued answer
+            // could outlast the PEP's timeout.
+            new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
         }
     }
 
