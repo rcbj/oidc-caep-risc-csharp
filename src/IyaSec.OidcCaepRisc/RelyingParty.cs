@@ -111,6 +111,9 @@ public sealed class RelyingParty
     volatile ISessionTokenStore store;
     readonly TokenCacheOptions cacheOptions;
 
+    // The absolute lifetime of a cached session (zero: off), for the receiver's retry deadline.
+    internal TimeSpan CacheAbsoluteLifetime => cacheOptions.AbsoluteLifetime;
+
     public static RelyingParty FromFile(string path) => Create(Config.ReadConfigFile(path));
 
     public static RelyingParty Create(Dictionary<string, object?>? config)
@@ -647,7 +650,7 @@ public sealed class RelyingParty
             var login = entry.Value.Login;
             if ((!string.IsNullOrEmpty(subject) && login.Subject == subject) ||
                 (!string.IsNullOrEmpty(providerSession) && login.Sid == providerSession) ||
-                (!string.IsNullOrEmpty(email) && string.Equals(login.Email, email, StringComparison.OrdinalIgnoreCase)))
+                (!string.IsNullOrEmpty(email) && string.Equals(VerifiedEmail(login), email, StringComparison.OrdinalIgnoreCase)))
             {
                 // With a cut-off, a cached sign-in is decided by the store's
                 // entry (DecideSession denies once it is gone); one the cache

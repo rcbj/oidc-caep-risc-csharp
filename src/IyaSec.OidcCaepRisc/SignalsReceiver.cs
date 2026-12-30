@@ -333,7 +333,8 @@ public sealed class SignalsReceiver
                 }
                 // Past its window: refused, and its removals retried here.
                 Settled(jti);
-                KeepForRetry(err.Retries.Select(item => item with { Cutoff = (item.Issued < first ? item.Issued : first) + RetrySkew }));
+                var deadline = first + RetryDeadline;
+                KeepForRetry(err.Retries.Select(item => item with { Cutoff = (item.Issued < first ? item.Issued : first) + RetrySkew, Deadline = deadline }));
                 log.Error("ssf: SET " + jti + " refused after its removal kept failing; the removal is retried locally: " + err.Message);
                 lock (ack) errs[jti] = new Dictionary<string, object?>
                 {
@@ -595,8 +596,21 @@ public sealed class SignalsReceiver
         public DateTime Deadline { get; init; } = DateTime.MaxValue;
     }
 
-    // How long a removal is retried after it was refused (one day).
-    internal TimeSpan RetryDeadline { get; set; } = TimeSpan.FromDays(1);
+    // How long after its first failure a removal is retried: the redelivery
+    // window, plus the absolute lifetime of a cached session (30 days when it
+    // is off), plus RetrySkew. A retry never outlives the tokens it covers.
+    internal TimeSpan? RetryDeadlineOverride { get; set; }
+
+    internal TimeSpan RetryDeadline
+    {
+        get
+        {
+            if (RetryDeadlineOverride is { } given) return given;
+            var lifetime = party?.CacheAbsoluteLifetime ?? TimeSpan.Zero;
+            if (lifetime <= TimeSpan.Zero) lifetime = TimeSpan.FromDays(30);
+            return RedeliveryWindow + lifetime + RetrySkew;
+        }
+    }
 
     readonly object retryGate = new();
     // jti -> the first failure; its order, to drop the oldest at the bound;

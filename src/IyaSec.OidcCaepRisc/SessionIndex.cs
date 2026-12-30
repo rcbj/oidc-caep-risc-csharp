@@ -128,8 +128,15 @@ public sealed class SessionIndex
             {
                 if (sessions.TryGetValue(localId, out var held) && held.GetValueOrDefault("person") is string person && person.Length > 0) owners.Add(person);
             }
+            // The provider session's own sessions too, so one with no known
+            // owner still ends.
             if (owners.Count == 0) return named;
-            return FindHeld(session => session.GetValueOrDefault("person") is string person && owners.Contains(person));
+            var found = FindHeld(session => session.GetValueOrDefault("person") is string person && owners.Contains(person));
+            foreach (var localId in named)
+            {
+                if (!found.Contains(localId)) found.Add(localId);
+            }
+            return found;
         }
     }
 

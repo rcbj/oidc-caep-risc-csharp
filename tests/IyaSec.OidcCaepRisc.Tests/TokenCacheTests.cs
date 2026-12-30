@@ -1027,7 +1027,7 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
             .WithLog(warned)
             .Build();
         receiver.RedeliveryWindow = TimeSpan.Zero;
-        receiver.RetryDeadline = TimeSpan.Zero;
+        receiver.RetryDeadlineOverride = TimeSpan.Zero;
         receiver.Start();
         receiver.Stop();
         SignIn(rp, "deadline-user", "deadline-1");
@@ -1043,6 +1043,20 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         receiver.PollOnce();
         Assert.Equal(0, receiver.RetryCount);
         lock (warned) Assert.Single(warned.Lines, line => line.Contains("was dropped after"));
+    }
+
+    [Fact]
+    public void ARetryDeadlineIsTheWindowPlusTheAbsoluteLifetimePlusSixtySeconds()
+    {
+        var withLifetime = ConfigMap();
+        withLifetime["tokenCache"] = new Dictionary<string, object?> { ["absoluteLifetimeSec"] = 3600 };
+        var rp = RelyingParty.Create(withLifetime);
+        var receiver = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { }).WithRelyingParty(rp).WithLog(new Quiet()).Build();
+        Assert.Equal(receiver.RedeliveryWindow + TimeSpan.FromHours(1) + TimeSpan.FromSeconds(60), receiver.RetryDeadline);
+        var off = ConfigMap();
+        off["tokenCache"] = new Dictionary<string, object?> { ["absoluteLifetimeSec"] = 0 };
+        var unbounded = SignalsReceiver.New(tx.Stub.BaseUrl, (_, _) => { }).WithRelyingParty(RelyingParty.Create(off)).WithLog(new Quiet()).Build();
+        Assert.Equal(unbounded.RedeliveryWindow + TimeSpan.FromDays(30) + TimeSpan.FromSeconds(60), unbounded.RetryDeadline);
     }
 
     sealed class Warnings : SignalsReceiver.Log
@@ -1370,6 +1384,15 @@ public class TokenCacheRelyingPartyTests : IClassFixture<ProviderFixture>, IClas
         SignIn(rp, "unv-user", "unv-1");
         Assert.Equal(0, rp.RemoveSessionsOf(null, null, "unv-user@example.com"));
         Assert.NotNull(rp.SessionTokensFor("unv-1"));
+        // Nor this process's record of the sign-in, nor the session index.
+        var logins = (System.Collections.IDictionary)typeof(RelyingParty)
+            .GetField("logins", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(rp)!;
+        Assert.True(logins.Contains(TokenCacheSlots.Sha256("unv-1")));
+        var unverified = new RelyingParty.Login { Subject = "unv-user", Email = "unv-user@example.com", Claims = new Dictionary<string, object?> { ["email_verified"] = false } };
+        Assert.False(SessionIndex.TrackedFromLogin("unv-1", unverified, null).ContainsKey("email"));
+        var asString = new RelyingParty.Login { Subject = "s-user", Email = "s-user@example.com", Claims = new Dictionary<string, object?> { ["email_verified"] = "true" } };
+        Assert.Equal("s-user@example.com", SessionIndex.TrackedFromLogin("s-1", asString, null)["email"]);
         lock (fx.State) fx.State.EmailUnverified = false;
         SignIn(rp, "ver-user", "ver-1");
         Assert.Equal(1, rp.RemoveSessionsOf(null, null, "ver-user@example.com"));

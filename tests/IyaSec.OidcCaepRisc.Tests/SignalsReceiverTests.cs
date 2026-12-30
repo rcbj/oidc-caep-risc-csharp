@@ -365,6 +365,15 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
         receiver.PollOnce();
         Assert.Equal(new[] { "L-n1" }, ended);
         receiver.PollOnce();
+        ended.Clear();
+        // A provider session shared by an owner and a session that named
+        // nobody: the owner's sessions and the ownerless one all end.
+        receiver.Track(Session("L-m1", "hal", "IDP-M"));
+        receiver.Track(new Dictionary<string, object?> { ["local_id"] = "L-m2", ["idp_session"] = "IDP-M" });
+        fx.Deliver(Events.Event["accountDisabled"], Sid("IDP-M"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-h1", "L-m1", "L-m2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
         receiver.Stop();
     }
 
