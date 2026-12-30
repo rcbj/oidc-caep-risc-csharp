@@ -179,14 +179,33 @@ public sealed class TransmitterFixture : IDisposable
         return h + "." + p + "." + Codec.B64UrlEncode(signature);
     }
 
-    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key)
+    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key) =>
+        Deliver(eventType, subId, extra, key, (long?)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+
+    // A SET of several events, each naming its own subject, in this order.
+    public string DeliverEvents(List<(string Type, Dictionary<string, object?> Subject)> events, RSA key)
+    {
+        var jti = Guid.NewGuid().ToString();
+        var bodies = new Dictionary<string, object?>();
+        foreach (var (type, subject) in events) bodies[type] = new Dictionary<string, object?> { ["event_timestamp"] = 1, ["subject"] = subject };
+        var payload = new Dictionary<string, object?>
+        {
+            ["iss"] = Stub.BaseUrl, ["aud"] = "my-app", ["jti"] = jti,
+            ["iat"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ["events"] = bodies,
+        };
+        lock (Stub.Queue) Stub.Queue[jti] = Jws(payload, key, null);
+        return jti;
+    }
+
+    public string Deliver(string eventType, Dictionary<string, object?> subId, Dictionary<string, object?>? extra, RSA key, long? iat)
     {
         var jti = Guid.NewGuid().ToString();
         var payload = new Dictionary<string, object?>
         {
             ["iss"] = Stub.BaseUrl, ["aud"] = "my-app", ["jti"] = jti,
-            ["iat"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ["sub_id"] = subId,
+            ["iat"] = iat, ["sub_id"] = subId,
         };
+        if (iat == null) payload.Remove("iat");
         var body = new Dictionary<string, object?> { ["event_timestamp"] = 1 };
         if (extra != null) foreach (var entry in extra) body[entry.Key] = entry.Value;
         payload["events"] = new Dictionary<string, object?> { [eventType] = body };
@@ -256,6 +275,9 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
     [Fact]
     public void PollsAndEndsOnlyTheNamedSession()
     {
+        // The stub is shared by the class: only the acknowledgements from here on count.
+        int before;
+        lock (fx.Stub) before = fx.Stub.Acked.Count;
         var ended = new List<List<string>>();
         var seen = new List<Dictionary<string, object?>>();
         var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => ended.Add(ids.ToList()))
@@ -282,7 +304,8 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
         Assert.Equal(Events.Event["credentialChange"], seen[1]["type"]);
         Assert.Equal(false, seen[1]["ended"]);
         receiver.PollOnce();
-        var acked = fx.Stub.Acked.ToList();
+        List<string> acked;
+        lock (fx.Stub) acked = fx.Stub.Acked.Skip(before).ToList();
         var expected = new List<string> { revoked };
         foreach (var item in acked) if (item != revoked) expected.Add(item);
         Assert.Equal(expected, acked);
@@ -294,6 +317,100 @@ public class SignalsReceiverTests : IClassFixture<TransmitterFixture>
         receiver.Verify("abc");
         Assert.Equal("abc", fx.Stub.VerifyState);
         Assert.Equal(204, fx.Stub.VerifyStatus);
+        receiver.Stop();
+    }
+
+    [Fact]
+    public void AnAccountWideEventWithASessionInItsSubjectEndsEverySessionOfThePerson()
+    {
+        var ended = new List<string>();
+        var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => { lock (ended) ended.AddRange(ids); })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(Session("L-d1", "dora", "IDP-D1"));
+        receiver.Track(Session("L-d2", "dora", "IDP-D2"));
+        receiver.Track(Session("L-e1", "eve", "IDP-E1"));
+        // session-revoked narrows to the session it names...
+        fx.Deliver(Events.Event["sessionRevoked"], Complex("dora", "IDP-D1"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1" }, ended);
+        // Acknowledged, so it is not delivered again.
+        receiver.PollOnce();
+        receiver.Track(Session("L-d1", "dora", "IDP-D1"));
+        ended.Clear();
+        // ...an account-wide event does not, though its subject names one session.
+        fx.Deliver(Events.Event["accountDisabled"], Complex("dora", "IDP-D1"), null, fx.Signing);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1", "L-d2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.Stop();
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingABareOpaqueIdEndsThatPersonsSessions()
+    {
+        var ended = new List<string>();
+        var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => { lock (ended) ended.AddRange(ids); })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(Session("L-p1", "pia", "IDP-P1"));
+        receiver.Track(Session("L-p2", "pia", "IDP-P2"));
+        receiver.Track(Session("L-q1", "quinn", "urn:uuid:pia"));
+        fx.Deliver(Events.Event["accountDisabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:pia" }, null, fx.Signing);
+        receiver.PollOnce();
+        // The person's sessions, and not a session whose provider id is that value.
+        Assert.Equal(new[] { "L-p1", "L-p2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
+        receiver.Stop();
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
+    {
+        var ended = new List<string>();
+        var receiver = SignalsReceiver.New(fx.Stub.BaseUrl, (ids, _) => { lock (ended) ended.AddRange(ids); })
+            .WithHeaders(() => new Dictionary<string, string> { ["authorization"] = "Bearer app-token" })
+            .WithPollIntervalMs(60_000)
+            .WithLog(new Quiet())
+            .Build();
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(Session("L-g1", "gil", "IDP-G1"));
+        receiver.Track(Session("L-g2", "gil", "IDP-G2"));
+        receiver.Track(Session("L-h1", "hal", "IDP-H1"));
+        receiver.Track(new Dictionary<string, object?> { ["local_id"] = "L-n1", ["idp_session"] = "IDP-N1" });
+        Dictionary<string, object?> Sid(string id) => new()
+        {
+            ["format"] = "complex",
+            ["session"] = new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = id },
+        };
+        fx.Deliver(Events.Event["accountDisabled"], Sid("IDP-G1"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-g1", "L-g2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
+        ended.Clear();
+        // No known owner: the provider session's own sessions.
+        fx.Deliver(Events.Event["accountDisabled"], Sid("IDP-N1"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-n1" }, ended);
+        receiver.PollOnce();
+        ended.Clear();
+        // A provider session shared by an owner and a session that named
+        // nobody: the owner's sessions and the ownerless one all end.
+        receiver.Track(Session("L-m1", "hal", "IDP-M"));
+        receiver.Track(new Dictionary<string, object?> { ["local_id"] = "L-m2", ["idp_session"] = "IDP-M" });
+        fx.Deliver(Events.Event["accountDisabled"], Sid("IDP-M"), null, fx.Signing);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-h1", "L-m1", "L-m2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
         receiver.Stop();
     }
 

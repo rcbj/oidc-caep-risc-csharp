@@ -33,7 +33,9 @@ public sealed class JweException : Exception
 /// HPKE-n-KE (draft-ietf-jose-hpke-encrypt-22; HPKE-4-KE and HPKE-6-KE do not exist). Content:
 /// A128GCM, A192GCM, A256GCM; A128CBC-HS256, A192CBC-HS384, A256CBC-HS512 only when CBC is allowed.
 /// Refused: RSA1_5, RSA-OAEP (SHA-1), dir, symmetric and PBES2 key management, zip, crit.
-/// Every failure is the same <see cref="JweException"/>.
+/// Every failure is the same <see cref="JweException"/>. jose-jwt parses and decrypts every JWE
+/// but HPKE Integrated; the post-quantum key management is ours, plugged into it
+/// (<see cref="AlgorithmTable"/> says which is which).
 /// </summary>
 public sealed class JweDecryptor
 {
@@ -128,7 +130,7 @@ public sealed class JweDecryptor
         var tag = B64(parts[4]);
         if (encryptedKey == null || iv == null || ciphertext == null || tag == null) return null;
         var aad = Encoding.ASCII.GetBytes(parts[0]);
-        var integrated = alg.StartsWith("HPKE-", StringComparison.Ordinal) && !alg.EndsWith("-KE", StringComparison.Ordinal);
+        var integrated = Integrated(alg);
         if (integrated)
         {
             if (enc != null || iv.Length != 0 || tag.Length != 0) return null;
@@ -148,9 +150,7 @@ public sealed class JweDecryptor
                     if (plain != null) return plain;
                     continue;
                 }
-                var cek = ContentKey(alg, enc!, header, key, encryptedKey);
-                if (cek == null) continue;
-                var plaintext = DecryptContent(enc!, cek, iv, ciphertext, tag, aad);
+                var plaintext = ThroughJoseJwt(compact, alg, enc!, header, key, encryptedKey, iv, tag);
                 if (plaintext != null) return plaintext;
             }
             catch (Exception) { }
@@ -160,33 +160,104 @@ public sealed class JweDecryptor
 
     // ------------------------------------------------------------------ key management
 
-    byte[]? ContentKey(string alg, string enc, JsonObject header, JsonObject key, byte[] encryptedKey)
+    /// <summary>
+    /// jose-jwt parses the compact JWE, unwraps the content key and decrypts the content (A*GCM,
+    /// A*CBC-HS*): itself for the Standard rows of <see cref="AlgorithmTable"/> (RSA-OAEP-256,
+    /// ECDH-ES and ECDH-ES+A*KW on P-256/384/521), and through <see cref="IyaKeyManagement"/>, our
+    /// key management registered with it, for ML-KEM and HPKE-n-KE. The checks above jose-jwt are
+    /// this library's policy and stay here: the algorithm lists, the IV and tag sizes, the epk on
+    /// the key's own curve, an empty encrypted key for ECDH-ES, strict base64url everywhere.
+    /// </summary>
+    static byte[]? ThroughJoseJwt(string compact, string alg, string enc, JsonObject header, JsonObject key, byte[] encryptedKey, byte[] iv, byte[] tag)
     {
-        var cekLength = CekLength(enc);
-        if (alg == "RSA-OAEP-256")
+        if (enc.EndsWith("GCM", StringComparison.Ordinal) ? iv.Length != 12 || tag.Length != 16 : iv.Length != 16 || tag.Length != CekLength(enc) / 2) return null;
+        object management;
+        if (AlgorithmTable.Of(AlgorithmTable.JweAlg, alg) == CryptoProvider.Iya)
         {
-            using var rsa = RsaOf(key);
-            var cek = rsa.Decrypt(encryptedKey, RSAEncryptionPadding.OaepSHA256);
-            return cek.Length == cekLength ? cek : null;
+            management = new IyaKek(alg, enc, header, key);
         }
-        if (alg.StartsWith("ECDH-ES", StringComparison.Ordinal))
+        else if (alg == "RSA-OAEP-256")
+        {
+            management = RsaOf(key);
+        }
+        else
         {
             var epk = header["epk"] as JsonObject;
             if (epk == null || Str(epk, "kty") != "EC" || Str(epk, "crv") != Str(key, "crv")) return null;
-            var z = EcdhZ(key, epk);
-            var apu = header.ContainsKey("apu") ? B64(Str(header, "apu")) : Array.Empty<byte>();
-            var apv = header.ContainsKey("apv") ? B64(Str(header, "apv")) : Array.Empty<byte>();
-            if (apu == null || apv == null) return null;
-            if (alg == "ECDH-ES")
+            if (B64(Str(epk, "x")) == null || B64(Str(epk, "y")) == null) return null;
+            if (header.ContainsKey("apu") && B64(Str(header, "apu")) == null) return null;
+            if (header.ContainsKey("apv") && B64(Str(header, "apv")) == null) return null;
+            if (alg == "ECDH-ES" && encryptedKey.Length != 0) return null;
+            management = ECDiffieHellman.Create(new ECParameters
             {
-                if (encryptedKey.Length != 0) return null;
-                return ConcatKdf(z, enc, apu, apv, cekLength);
-            }
-            var kekLength = alg.EndsWith("A128KW") ? 16 : alg.EndsWith("A192KW") ? 24 : 32;
-            var kek = ConcatKdf(z, alg, apu, apv, kekLength);
-            var unwrapped = AesKwUnwrap(kek, encryptedKey);
-            return unwrapped.Length == cekLength ? unwrapped : null;
+                Curve = NistCurve(Str(key, "crv")!), D = B64(Str(key, "d"))!, Q = new ECPoint { X = B64(Str(key, "x"))!, Y = B64(Str(key, "y"))! },
+            });
         }
+        try
+        {
+            return Jose.JWE.Decrypt(compact, management, alg, enc, JoseSettings.Value).PlaintextBytes;
+        }
+        finally
+        {
+            (management as IDisposable)?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// jose-jwt's settings, built once and never changed: its defaults, less every key management
+    /// this library refuses (RSA1_5, RSA-OAEP with SHA-1, the other OAEP hashes, dir, AES and
+    /// AES-GCM key wrap, PBES2) and compression, plus <see cref="IyaKeyManagement"/> for the Iya rows.
+    /// Lazy (thread-safe, built once): <see cref="AlgorithmTable"/> reads <see cref="Algorithms"/>
+    /// while it is built, so neither may need the other in its static initialiser.
+    /// </summary>
+    static readonly Lazy<Jose.JwtSettings> JoseSettings = new(BuildSettings, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>HPKE Integrated Encryption: the HPKE ciphertext is the JWE ciphertext, with no enc.</summary>
+    internal static bool Integrated(string alg) => alg.StartsWith("HPKE-", StringComparison.Ordinal) && !alg.EndsWith("-KE", StringComparison.Ordinal);
+
+    static Jose.JwtSettings BuildSettings()
+    {
+        var settings = new Jose.JwtSettings();
+        foreach (var refused in new[]
+        {
+            "RSA1_5", "RSA-OAEP", "RSA-OAEP-384", "RSA-OAEP-512", "dir", "A128KW", "A192KW", "A256KW",
+            "A128GCMKW", "A192GCMKW", "A256GCMKW", "PBES2-HS256+A128KW", "PBES2-HS384+A192KW", "PBES2-HS512+A256KW",
+        })
+            settings.DeregisterJwa(refused);
+        settings.DeregisterCompression("DEF");
+        // HPKE Integrated (no enc, no content key) never reaches jose-jwt; every other Iya row is ours inside it.
+        foreach (var row in AlgorithmTable.Rows.Where(row => row.Kind == AlgorithmTable.JweAlg && row.Provider == CryptoProvider.Iya && !Integrated(row.Id)))
+            settings.RegisterJwa(row.Id, new IyaKeyManagement());
+        return settings;
+    }
+
+    /// <summary>What <see cref="IyaKeyManagement"/> is handed for one key: the key and the header as this library parsed it.</summary>
+    sealed record IyaKek(string Alg, string Enc, JsonObject Header, JsonObject Key);
+
+    /// <summary>
+    /// ML-KEM and HPKE-n-KE key management, this library's own code, as a jose-jwt
+    /// <see cref="Jose.IKeyManagement"/>: jose-jwt decrypts the content with the key it returns.
+    /// Decryption only.
+    /// </summary>
+    sealed class IyaKeyManagement : Jose.IKeyManagement
+    {
+        public byte[][] WrapNewKey(int cekSizeBits, object key, IDictionary<string, object> header) => throw new NotSupportedException("decryption only");
+
+        public byte[] WrapKey(byte[] cek, object key, IDictionary<string, object> header) => throw new NotSupportedException("decryption only");
+
+        public byte[] Unwrap(byte[] encryptedCek, object key, int cekSizeBits, IDictionary<string, object> header)
+        {
+            var kek = (IyaKek)key;
+            var cek = ContentKey(kek.Alg, kek.Enc, kek.Header, kek.Key, encryptedCek);
+            if (cek == null || cek.Length * 8 != cekSizeBits) throw new ArgumentException("the content key could not be unwrapped");
+            return cek;
+        }
+    }
+
+    /// <summary>The content key for ML-KEM (direct or with AES key wrap) and HPKE-n-KE; null when it cannot be had.</summary>
+    static byte[]? ContentKey(string alg, string enc, JsonObject header, JsonObject key, byte[] encryptedKey)
+    {
+        var cekLength = CekLength(enc);
         if (alg.StartsWith("ML-KEM-", StringComparison.Ordinal))
         {
             var ek = B64(Str(header, "ek"));
@@ -212,32 +283,6 @@ public sealed class JweDecryptor
             return cek != null && cek.Length == cekLength ? cek : null;
         }
         return null;
-    }
-
-    /// <summary>The ECDH shared secret Z: the x coordinate of d * epk.</summary>
-    static byte[] EcdhZ(JsonObject key, JsonObject epk)
-    {
-        var curve = NistCurve(Str(key, "crv")!);
-        using var mine = ECDiffieHellman.Create(new ECParameters
-        {
-            Curve = curve, D = B64(Str(key, "d"))!, Q = new ECPoint { X = B64(Str(key, "x"))!, Y = B64(Str(key, "y"))! },
-        });
-        using var theirs = ECDiffieHellman.Create(new ECParameters
-        {
-            Curve = curve, Q = new ECPoint { X = B64(Str(epk, "x"))!, Y = B64(Str(epk, "y"))! },
-        });
-        return mine.DeriveRawSecretAgreement(theirs.PublicKey);
-    }
-
-    /// <summary>The Concat KDF of RFC 7518 section 4.6.2 (NIST SP 800-56A, SHA-256).</summary>
-    static byte[] ConcatKdf(byte[] z, string algorithmId, byte[] apu, byte[] apv, int length)
-    {
-        var otherInfo = LengthPrefixed(Encoding.ASCII.GetBytes(algorithmId))
-            .Concat(LengthPrefixed(apu)).Concat(LengthPrefixed(apv)).Concat(UInt32(length * 8)).ToArray();
-        var output = new List<byte>();
-        for (uint counter = 1; output.Count < length; counter++)
-            output.AddRange(SHA256.HashData(UInt32((int)counter).Concat(z).Concat(otherInfo).ToArray()));
-        return output.Take(length).ToArray();
     }
 
     /// <summary>
@@ -274,37 +319,6 @@ public sealed class JweDecryptor
         "A256CBC-HS512" => 64,
         _ => throw new ArgumentException(enc),
     };
-
-    static byte[]? DecryptContent(string enc, byte[] cek, byte[] iv, byte[] ciphertext, byte[] tag, byte[] aad)
-    {
-        if (enc.EndsWith("GCM", StringComparison.Ordinal))
-        {
-            if (iv.Length != 12 || tag.Length != 16) return null;
-            var plain = new byte[ciphertext.Length];
-            using var gcm = new AesGcm(cek, 16);
-            gcm.Decrypt(iv, ciphertext, tag, plain, aad);
-            return plain;
-        }
-        // RFC 7518 section 5.2: MAC_KEY is the first half, ENC_KEY the second; the tag is the
-        // first half of HMAC(MAC_KEY, AAD || IV || C || AL). The MAC is checked first.
-        if (iv.Length != 16) return null;
-        var half = cek.Length / 2;
-        var macKey = cek[..half];
-        var encKey = cek[half..];
-        var al = new byte[8];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(al, (ulong)aad.Length * 8);
-        var macInput = aad.Concat(iv).Concat(ciphertext).Concat(al).ToArray();
-        byte[] mac = half switch
-        {
-            16 => HMACSHA256.HashData(macKey, macInput),
-            24 => HMACSHA384.HashData(macKey, macInput),
-            _ => HMACSHA512.HashData(macKey, macInput),
-        };
-        if (tag.Length != half || !CryptographicOperations.FixedTimeEquals(mac[..half], tag)) return null;
-        using var aes = Aes.Create();
-        aes.Key = encKey;
-        return aes.DecryptCbc(ciphertext, iv, PaddingMode.PKCS7);
-    }
 
     // ------------------------------------------------------------------ keys
 

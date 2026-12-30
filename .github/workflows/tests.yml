@@ -16,3 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build --target test .
+
+  # jose-jwt takes a different ECDH-ES path on Windows (CNG), so the JWE vectors run there too.
+  jwe-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      # nuget.config names /nupkg (the optional PEP package's source in the image); it must exist.
+      - run: New-Item -ItemType Directory -Force \nupkg | Out-Null
+      - run: dotnet test tests/IyaSec.OidcCaepRisc.Tests --filter "FullyQualifiedName~JweVectorTests"

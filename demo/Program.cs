@@ -677,7 +677,7 @@ public sealed class DemoApp
             tokenType = login.TokenType.Length == 0 ? null : login.TokenType;
             if (party != null)
             {
-                var held = party.SessionStore.Get(sid);
+                var held = party.SessionTokensFor(sid);
                 if (held != null && held.TokenType.Length > 0) tokenType = held.TokenType;
             }
         }

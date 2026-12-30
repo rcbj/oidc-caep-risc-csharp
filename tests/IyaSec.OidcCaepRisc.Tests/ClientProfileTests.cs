@@ -94,6 +94,49 @@ public class ClientProfileTests : IClassFixture<ProviderFixture>
         Assert.Empty(fx.State.ProofErrors);
     }
 
+    // The length of a real access token iya-sts signs with ML-DSA-87. The stub's token is filler of that length.
+    const int MlDsa87TokenLength = 7000;
+
+    // A relying party with an ML-DSA-87 DPoP key, signed in with an access token of that length:
+    // about 18 KB of headers (rcbj/iya-sts#3238).
+    (RelyingParty Rp, RelyingParty.Login Login) LargeSignIn()
+    {
+        fx.State.DpopAlgs = new List<object?> { "ML-DSA-87" };
+        fx.State.AccessTokenLength = MlDsa87TokenLength;
+        var rp = RelyingParty.Create(With(With(ConfigMap(), "dpop", "always"), "dpopAlg", "ML-DSA-87"));
+        var login = SignIn(rp, null, null).Login;
+        Assert.Equal(MlDsa87TokenLength, login.AccessToken!.Length);
+        return (rp, login);
+    }
+
+    [Fact]
+    public void AnMlDsa87RequestOver16KbIsSentWhole()
+    {
+        var (rp, login) = LargeSignIn();
+        Assert.Equal("user-1", rp.UserInfo(login.AccessToken, "user-1")["sub"]);
+        var (authorization, dpop) = Assert.Single(fx.State.UserInfoRequests);
+        Assert.Equal("DPoP " + login.AccessToken, authorization);
+        // The stub verified this proof's signature, which covers all of it, its key and its ath.
+        Assert.Equal(1, fx.State.UserInfoProofs);
+        Assert.Empty(fx.State.ProofErrors);
+        // An ML-DSA-87 signature is 4627 octets.
+        Assert.Equal(4627, Codec.B64UrlDecode(dpop.Split('.')[2], "signature").Length);
+        var size = authorization.Length + dpop.Length;
+        Console.WriteLine($"Authorization and DPoP headers: {size} characters");
+        Assert.True(size > 16_384, $"the two headers are only {size} characters");
+    }
+
+    [Fact]
+    public void A431ToALargeRequestNamesTheStatus()
+    {
+        var (rp, login) = LargeSignIn();
+        fx.State.UserInfoStatus = 431;
+        var refused = Assert.Throws<OidcError>(() => rp.UserInfo(login.AccessToken, "user-1"));
+        Assert.Equal("userinfo answered 431", refused.Message);
+        // Asked once: the refusal is not retried.
+        Assert.Single(fx.State.UserInfoRequests);
+    }
+
     [Fact]
     public void TokenTypeMustMatchWhetherAProofWasSent()
     {

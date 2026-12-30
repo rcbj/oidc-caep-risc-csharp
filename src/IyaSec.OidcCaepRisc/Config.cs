@@ -139,7 +139,7 @@ public static class Config
         if (!string.IsNullOrEmpty(tlsCa)) output["tlsCa"] = tlsCa;
         if (!signals) output["signals"] = false;
         if (ssf != null) output["ssf"] = ssf;
-        foreach (var name in new[] { "dpop", "idTokenSigningAlgs", "requireIdTokenTypAndAtHash", "acrValues" })
+        foreach (var name in new[] { "dpop", "idTokenSigningAlgs", "requireIdTokenTypAndAtHash", "acrValues", "tokenCache" })
         {
             if (doc.TryGetValue(name, out var value) && value != null) output[name] = value;
         }
@@ -236,6 +236,7 @@ public static class Config
             if (output["pep"] == null) output.Remove("pep");
             else output["pep"] = Jsons.Map(output["pep"]) ?? throw new OidcError("config", "pep must be an object");
         }
+        output["tokenCache"] = TokenCacheSection(output.GetValueOrDefault("tokenCache"));
         if (Jsons.Map(output.GetValueOrDefault("ssf")) is { } ssfOut && ssfOut.ContainsKey("addSubjects") && ssfOut["addSubjects"] is not bool)
         {
             throw new OidcError("config", "ssf.addSubjects must be true or false");
@@ -249,6 +250,33 @@ public static class Config
     /// <c>allowInsecure</c> does not relax this rule; it only lets the provider's own endpoints use http.
     /// </summary>
     public static string CheckRedirectUri(string value, string name) => CheckRedirect(value, name);
+
+    /// <summary>
+    /// The <c>tokenCache</c> section with its defaults: <c>idleTimeoutSec</c> 86400 (24 hours),
+    /// <c>absoluteLifetimeSec</c> 2592000 (30 days), each <c>0</c> for off, and
+    /// <c>maxSessions</c> 100000, and <c>maxSessionsPerSubject</c> 256 (<c>0</c> for no cap).
+    /// </summary>
+    static Dictionary<string, object?> TokenCacheSection(object? value)
+    {
+        var section = value == null ? new Dictionary<string, object?>() : Jsons.Map(value) ?? throw new OidcError("config", "tokenCache must be an object");
+        var output = new Dictionary<string, object?>();
+        foreach (var entry in section) output[entry.Key] = entry.Value;
+        output["idleTimeoutSec"] = Seconds(section.GetValueOrDefault("idleTimeoutSec"), 86_400, "tokenCache.idleTimeoutSec");
+        output["absoluteLifetimeSec"] = Seconds(section.GetValueOrDefault("absoluteLifetimeSec"), 2_592_000, "tokenCache.absoluteLifetimeSec");
+        var most = section.GetValueOrDefault("maxSessions");
+        if (most != null && (most is not (byte or short or int or long or float or double or decimal) || AsDouble(most) < 1))
+        {
+            throw new OidcError("config", "tokenCache.maxSessions must be a positive number");
+        }
+        output["maxSessions"] = most ?? 100_000L;
+        var perSubject = section.GetValueOrDefault("maxSessionsPerSubject");
+        if (perSubject != null && (perSubject is not (byte or short or int or long or float or double or decimal) || AsDouble(perSubject) < 0))
+        {
+            throw new OidcError("config", "tokenCache.maxSessionsPerSubject must be 0 or a positive number");
+        }
+        output["maxSessionsPerSubject"] = perSubject ?? 256L;
+        return output;
+    }
 
     static string Mode(object? value, string name)
     {
